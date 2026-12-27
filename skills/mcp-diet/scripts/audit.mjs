@@ -4,10 +4,22 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  formatMcpSarif,
+  parseCodexTomlMcp,
+  probeStdioServer,
+} from './probe.mjs';
 
-export const RULES_VERSION = '1.0.0';
+export {
+  formatMcpSarif,
+  parseCodexTomlMcp,
+  probeStdioServer,
+};
+
+export const RULES_VERSION = '1.1.0';
 
 const CACHE_SCHEMA_VERSION = 1;
+const ALLOWLIST_SCHEMA_VERSION = 1;
 const MAX_SERVER_TOKENS = 4000;
 const MAX_TOTAL_TOKENS = 12000;
 
@@ -27,14 +39,19 @@ const HELP_TEXT = [
   'hardcoded secrets, rug-pull schema mutations, and context token bloat.',
   '',
   'Options:',
-  '  --root <dir>        Workspace root directory (default: current directory)',
-  '  --config <path>     MCP config JSON file to audit (repeatable)',
-  '  --schemas <path>    MCP tools/list JSON snapshot to audit and hash for rug-pull diffs',
-  '  --global            Discover user-global MCP configs (~/.claude, ~/.cursor, ~/.gemini, etc.)',
-  '  --cache <path>      Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
-  '  --force             Bypass cache and re-audit all configs/schemas',
-  '  --json              Emit compact JSON output',
-  '  --help              Show this help message',
+  '  --root <dir>          Workspace root directory (default: current directory)',
+  '  --config <path>       MCP config JSON or Codex TOML file to audit (repeatable)',
+  '  --schemas <path>      MCP tools/list JSON snapshot to audit and hash for rug-pull diffs',
+  '  --probe               Opt-in live stdio MCP initialize + tools/list probe (safe servers only)',
+  '  --probe-timeout <ms>  Per-server probe timeout in ms (default: 4000)',
+  '  --ack <server>        Pin reviewed non-critical server fingerprint into allowlist (repeatable)',
+  '  --allowlist <path>    Allowlist JSON path (default: <root>/.agents/mcp-diet-allow.json)',
+  '  --global              Discover user-global MCP configs (~/.claude, ~/.codex, ~/.cursor, ~/.gemini, etc.)',
+  '  --cache <path>        Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
+  '  --sarif               Emit SARIF 2.1.0 JSON for GitHub Code Scanning',
+  '  --force               Bypass cache and allowlist (or allow acknowledging CRITICAL servers)',
+  '  --json                Emit compact JSON output',
+  '  --help                Show this help message',
 ].join('\n');
 
 function asciiCompare(a, b) {
@@ -58,8 +75,13 @@ export function parseArgs(argv = process.argv.slice(2)) {
     root: undefined,
     configs: [],
     schemas: undefined,
+    probe: false,
+    probeTimeoutMs: 4000,
+    ack: [],
+    allowlist: undefined,
     global: false,
     cache: undefined,
+    sarif: false,
     force: false,
     json: false,
     help: false,
@@ -69,7 +91,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
     const arg = argv[i];
     if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--force') opts.force = true;
+    else if (arg === '--sarif') opts.sarif = true;
     else if (arg === '--json') opts.json = true;
+    else if (arg === '--probe') opts.probe = true;
     else if (arg === '--global' || arg === '-g') opts.global = true;
     else if (arg === '--root') { opts.root = path.resolve(readValueArg(argv, i, '--root')); i++; }
     else if (arg.startsWith('--root=')) opts.root = path.resolve(arg.slice('--root='.length));
@@ -77,6 +101,12 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (arg.startsWith('--config=')) opts.configs.push(path.resolve(arg.slice('--config='.length)));
     else if (arg === '--schemas') { opts.schemas = path.resolve(readValueArg(argv, i, '--schemas')); i++; }
     else if (arg.startsWith('--schemas=')) opts.schemas = path.resolve(arg.slice('--schemas='.length));
+    else if (arg === '--probe-timeout') { opts.probeTimeoutMs = Number(readValueArg(argv, i, '--probe-timeout')); i++; }
+    else if (arg.startsWith('--probe-timeout=')) opts.probeTimeoutMs = Number(arg.slice('--probe-timeout='.length));
+    else if (arg === '--ack') { opts.ack.push(readValueArg(argv, i, '--ack')); i++; }
+    else if (arg.startsWith('--ack=')) opts.ack.push(arg.slice('--ack='.length));
+    else if (arg === '--allowlist') { opts.allowlist = path.resolve(readValueArg(argv, i, '--allowlist')); i++; }
+    else if (arg.startsWith('--allowlist=')) opts.allowlist = path.resolve(arg.slice('--allowlist='.length));
     else if (arg === '--cache') { opts.cache = path.resolve(readValueArg(argv, i, '--cache')); i++; }
     else if (arg.startsWith('--cache=')) opts.cache = path.resolve(arg.slice('--cache='.length));
     else throw new Error(`Unknown option: ${arg}`);
@@ -86,13 +116,21 @@ export function parseArgs(argv = process.argv.slice(2)) {
   const cachePath = opts.cache ?? (opts.global && !opts.root
     ? path.join(os.homedir(), '.agents', '.skill-issue-cache.json')
     : path.join(root, '.agents', '.skill-issue-cache.json'));
+  const allowlistPath = opts.allowlist ?? (opts.global && !opts.root
+    ? path.join(os.homedir(), '.agents', 'mcp-diet-allow.json')
+    : path.join(root, '.agents', 'mcp-diet-allow.json'));
 
   return {
     root,
     configs: opts.configs,
     schemas: opts.schemas,
+    probe: opts.probe,
+    probeTimeoutMs: opts.probeTimeoutMs,
+    ack: opts.ack,
+    allowlistPath,
     global: opts.global,
     cachePath,
+    sarif: opts.sarif,
     force: opts.force,
     json: opts.json,
     help: opts.help,
@@ -180,6 +218,7 @@ export function discoverMcpConfigs(root) {
     path.join('.cursor', 'mcp.json'),
     path.join('.vscode', 'mcp.json'),
     path.join('.claude', 'mcp.json'),
+    path.join('.codex', 'config.toml'),
   ];
   const found = [];
   for (const rel of rels) {
@@ -194,9 +233,13 @@ export function discoverGlobalMcpConfigs() {
   const candidates = [
     path.join(home, '.claude', 'mcp.json'),
     path.join(home, '.cursor', 'mcp.json'),
+    path.join(home, '.codex', 'config.toml'),
     path.join(home, '.gemini', 'antigravity', 'mcp_config.json'),
     path.join(home, '.config', 'claude', 'claude_desktop_config.json'),
   ];
+  if (process.platform === 'win32') {
+    candidates.push(path.join(home, 'AppData', 'Roaming', 'Claude', 'claude_desktop_config.json'));
+  }
   return candidates.filter((p) => fs.existsSync(p) && fs.statSync(p).isFile());
 }
 
@@ -206,6 +249,11 @@ export function parseMcpConfig(filePath) {
   }
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
+    if (path.extname(filePath).toLowerCase() === '.toml') {
+      const toml = parseCodexTomlMcp(raw, filePath);
+      if (!toml.ok) return { ok: false, servers: {}, error: toml.error };
+      return { ok: true, servers: toml.servers, raw, error: null };
+    }
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { ok: false, servers: {}, error: `MCP config root must be an object: ${filePath}` };
@@ -524,14 +572,180 @@ function mapsEqual(a, b) {
   return true;
 }
 
-export function runAudit(rawOptions = {}) {
+function readAllowlist(allowlistPath) {
+  if (!allowlistPath || !fs.existsSync(allowlistPath)) {
+    return { schemaVersion: ALLOWLIST_SCHEMA_VERSION, acknowledged: {} };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(allowlistPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.acknowledged && typeof parsed.acknowledged === 'object') {
+      return { schemaVersion: ALLOWLIST_SCHEMA_VERSION, acknowledged: { ...parsed.acknowledged } };
+    }
+  } catch {
+    // Ignore malformed allowlist and treat as empty.
+  }
+  return { schemaVersion: ALLOWLIST_SCHEMA_VERSION, acknowledged: {} };
+}
+
+function writeAllowlist(allowlistPath, allowlistObj) {
+  if (!allowlistPath) return;
+  try {
+    fs.mkdirSync(path.dirname(allowlistPath), { recursive: true });
+    fs.writeFileSync(allowlistPath, `${JSON.stringify(allowlistObj, null, 2)}\n`, 'utf8');
+  } catch {
+    // Ignore read-only allowlist write errors.
+  }
+}
+
+function computeServerFingerprint(cfg, toolHashesForServer) {
+  const sortedTools = Object.keys(toolHashesForServer)
+    .sort(asciiCompare)
+    .reduce((acc, k) => { acc[k] = toolHashesForServer[k]; return acc; }, {});
+  return createHash('sha256').update(JSON.stringify({ cfg: cfg ?? null, tools: sortedTools })).digest('hex');
+}
+
+function collectToolHashesForServer(allToolHashes, serverName) {
+  const prefix = `${serverName}::`;
+  const out = {};
+  for (const [k, v] of Object.entries(allToolHashes ?? {})) {
+    if (k.startsWith(prefix)) out[k] = v;
+  }
+  return out;
+}
+
+function finalizeAudit(ctx) {
+  const {
+    root,
+    cachePath,
+    allowlistPath,
+    cache,
+    force,
+    ackNames,
+    currentHashes,
+    serverConfigs,
+    serverCount,
+    configFindings,
+    toolMap,
+    toolLabel,
+    prevToolHashes,
+  } = ctx;
+
+  let findings = [...configFindings];
+  let nextToolHashes = { ...prevToolHashes };
+  let totalTokens = 0;
+  let serverStats = [];
+  let topTools = [];
+
+  if (toolMap && Object.keys(toolMap).length > 0) {
+    const schemaAudit = auditToolSchemas(toolMap, prevToolHashes, toolLabel);
+    findings.push(...schemaAudit.findings);
+    nextToolHashes = { ...prevToolHashes, ...schemaAudit.nextToolHashes };
+    totalTokens = schemaAudit.totalTokens;
+    serverStats = schemaAudit.serverStats;
+    topTools = schemaAudit.topTools;
+  }
+
+  const allowlist = readAllowlist(allowlistPath);
+  const diagnostics = [];
+  let ackFailed = false;
+  const now = new Date().toISOString();
+  const knownServerNames = new Set([
+    ...Object.keys(serverConfigs),
+    ...Object.keys(toolMap ?? {}),
+  ]);
+
+  if (ackNames.length > 0) {
+    let changed = false;
+    for (const srvName of ackNames) {
+      if (!knownServerNames.has(srvName)) {
+        diagnostics.push(`ACK_ERROR: MCP server "${srvName}" not found.`);
+        ackFailed = true;
+        continue;
+      }
+      const srvFindings = findings.filter((f) => f.server === srvName);
+      const hasCrit = srvFindings.some((f) => f.severity === 'CRITICAL');
+      if (hasCrit && !force) {
+        diagnostics.push(`ACK_REFUSED: Server "${srvName}" has CRITICAL findings; re-run with --force only if thoroughly verified.`);
+        ackFailed = true;
+        continue;
+      }
+      const fp = computeServerFingerprint(serverConfigs[srvName], collectToolHashesForServer(nextToolHashes, srvName));
+      const maxSev = srvFindings.reduce(
+        (max, f) => ((SEVERITY_ORDER[f.severity] ?? 0) > (SEVERITY_ORDER[max] ?? 0) ? f.severity : max),
+        'CLEAN'
+      );
+      allowlist.acknowledged[srvName] = { hash: fp, maxSeverity: maxSev, acknowledgedAt: now };
+      changed = true;
+    }
+    if (changed) writeAllowlist(allowlistPath, allowlist);
+  }
+
+  const ackedServers = new Set();
+  for (const srvName of knownServerNames) {
+    const ackEntry = allowlist.acknowledged[srvName];
+    if (!ackEntry) continue;
+    const fp = computeServerFingerprint(serverConfigs[srvName], collectToolHashesForServer(nextToolHashes, srvName));
+    if (ackEntry.hash === fp && (!force || ackNames.includes(srvName))) {
+      ackedServers.add(srvName);
+    }
+  }
+
+  if (ackedServers.size > 0) {
+    findings = findings.filter((f) => !ackedServers.has(f.server));
+  }
+
+  findings.sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0) || asciiCompare(a.file, b.file) || asciiCompare(a.rule, b.rule));
+
+  const hasHigh = ackFailed || findings.some((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH');
+  const hasMedLow = findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW') || diagnostics.length > 0;
+  let exitCode = 0;
+  let status = 'clean';
+  if (hasHigh) { exitCode = 2; status = 'error'; }
+  else if (hasMedLow) { exitCode = 1; status = 'warn'; }
+
+  cache.schemaVersion = CACHE_SCHEMA_VERSION;
+  cache.mcpDiet = {
+    rulesVersion: RULES_VERSION,
+    configs: currentHashes,
+    tools: nextToolHashes,
+    serverCount,
+    ackedCount: ackedServers.size,
+    status,
+    checkedAt: now,
+  };
+  writeCache(cachePath, cache);
+
+  return {
+    rulesVersion: RULES_VERSION,
+    root,
+    serverCount,
+    scannedCount: Object.keys(currentHashes).length,
+    changedCount: Object.keys(currentHashes).length,
+    ackedCount: ackedServers.size,
+    skipped: false,
+    totalTokens,
+    serverStats,
+    topTools,
+    diagnostics,
+    findings,
+    exitCode,
+  };
+}
+
+function resolveAuditInputs(rawOptions = {}) {
   const root = rawOptions.root ? path.resolve(rawOptions.root) : (rawOptions.global ? path.join(os.homedir(), '.agents') : process.cwd());
   const cachePath = rawOptions.cachePath
     ? path.resolve(rawOptions.cachePath)
     : (rawOptions.global && !rawOptions.root
       ? path.join(os.homedir(), '.agents', '.skill-issue-cache.json')
       : path.join(root, '.agents', '.skill-issue-cache.json'));
+  const allowlistPath = rawOptions.allowlistPath
+    ? path.resolve(rawOptions.allowlistPath)
+    : (rawOptions.global && !rawOptions.root
+      ? path.join(os.homedir(), '.agents', 'mcp-diet-allow.json')
+      : path.join(root, '.agents', 'mcp-diet-allow.json'));
   const force = Boolean(rawOptions.force);
+  const ackNames = Array.isArray(rawOptions.ack) ? rawOptions.ack : [];
   const configPaths = rawOptions.configs && rawOptions.configs.length > 0
     ? rawOptions.configs.map((p) => path.resolve(p))
     : (rawOptions.global ? discoverGlobalMcpConfigs() : discoverMcpConfigs(root));
@@ -546,38 +760,20 @@ export function runAudit(rawOptions = {}) {
   if (schemasPath && fs.existsSync(schemasPath)) {
     currentHashes[`schema:${toPosix(path.relative(root, schemasPath) || schemasPath)}`] = createHash('sha256').update(fs.readFileSync(schemasPath)).digest('hex');
   }
+  return { root, cachePath, allowlistPath, force, ackNames, configPaths, schemasPath, currentHashes };
+}
 
-  const cache = readCache(cachePath);
-  const prev = cache.mcpDiet;
-  if (
-    !force &&
-    prev &&
-    prev.rulesVersion === RULES_VERSION &&
-    prev.status === 'clean' &&
-    mapsEqual(prev.configs, currentHashes)
-  ) {
-    return {
-      rulesVersion: RULES_VERSION,
-      serverCount: prev.serverCount ?? 0,
-      scannedCount: 0,
-      changedCount: 0,
-      skipped: true,
-      totalTokens: 0,
-      serverStats: [],
-      topTools: [],
-      findings: [],
-      exitCode: 0,
-    };
-  }
-
-  const findings = [];
+function loadConfigsAndSchemas(inputs) {
+  const { root, configPaths, schemasPath } = inputs;
+  const configFindings = [];
+  const serverConfigs = {};
   let serverCount = 0;
 
   for (const cfgPath of configPaths) {
     const label = toPosix(path.relative(root, cfgPath) || path.basename(cfgPath));
     const parsed = parseMcpConfig(cfgPath);
     if (!parsed.ok) {
-      findings.push({
+      configFindings.push({
         rule: 'CONFIG_PARSE_ERROR',
         severity: 'HIGH',
         file: label,
@@ -589,23 +785,20 @@ export function runAudit(rawOptions = {}) {
     }
     for (const [srvName, cfg] of Object.entries(parsed.servers)) {
       serverCount++;
-      findings.push(...auditServerConfig(srvName, cfg, label));
+      serverConfigs[srvName] = cfg;
+      configFindings.push(...auditServerConfig(srvName, cfg, label));
     }
   }
 
-  const prevToolHashes = prev && prev.rulesVersion === RULES_VERSION && prev.tools ? prev.tools : {};
-  let nextToolHashes = { ...prevToolHashes };
-  let totalTokens = 0;
-  let serverStats = [];
-  let topTools = [];
-
+  let toolMap = {};
+  let toolLabel = 'tools-snapshot.json';
   if (schemasPath) {
-    const label = toPosix(path.relative(root, schemasPath) || path.basename(schemasPath));
+    toolLabel = toPosix(path.relative(root, schemasPath) || path.basename(schemasPath));
     if (!fs.existsSync(schemasPath)) {
-      findings.push({
+      configFindings.push({
         rule: 'CONFIG_PARSE_ERROR',
         severity: 'HIGH',
-        file: label,
+        file: toolLabel,
         line: 1,
         server: 'schemas',
         message: `Schema snapshot file not found: ${schemasPath}`,
@@ -613,76 +806,157 @@ export function runAudit(rawOptions = {}) {
     } else {
       try {
         const parsedSchema = JSON.parse(fs.readFileSync(schemasPath, 'utf8'));
-        const map = normalizeToolSnapshot(parsedSchema);
-        const schemaAudit = auditToolSchemas(map, prevToolHashes, label);
-        findings.push(...schemaAudit.findings);
-        nextToolHashes = { ...prevToolHashes, ...schemaAudit.nextToolHashes };
-        totalTokens = schemaAudit.totalTokens;
-        serverStats = schemaAudit.serverStats;
-        topTools = schemaAudit.topTools;
+        toolMap = normalizeToolSnapshot(parsedSchema);
       } catch (err) {
-        findings.push({
+        configFindings.push({
           rule: 'CONFIG_PARSE_ERROR',
           severity: 'HIGH',
-          file: label,
+          file: toolLabel,
           line: 1,
           server: 'schemas',
-          message: `Failed to parse tool schema snapshot ${label}: ${err.message}`,
+          message: `Failed to parse tool schema snapshot ${toolLabel}: ${err.message}`,
         });
       }
     }
   }
 
-  findings.sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0) || asciiCompare(a.file, b.file) || asciiCompare(a.rule, b.rule));
+  return { configFindings, serverConfigs, serverCount, toolMap, toolLabel };
+}
 
-  const hasHigh = findings.some((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH');
-  const hasMedLow = findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW');
-  let exitCode = 0;
-  let status = 'clean';
-  if (hasHigh) { exitCode = 2; status = 'error'; }
-  else if (hasMedLow) { exitCode = 1; status = 'warn'; }
+export function runAudit(rawOptions = {}) {
+  const inputs = resolveAuditInputs(rawOptions);
+  const { root, cachePath, allowlistPath, force, ackNames, currentHashes } = inputs;
 
-  cache.schemaVersion = CACHE_SCHEMA_VERSION;
-  cache.mcpDiet = {
-    rulesVersion: RULES_VERSION,
-    configs: currentHashes,
-    tools: nextToolHashes,
-    serverCount,
-    status,
-    checkedAt: new Date().toISOString(),
-  };
-  writeCache(cachePath, cache);
+  const cache = readCache(cachePath);
+  const prev = cache.mcpDiet;
+  if (
+    !force &&
+    ackNames.length === 0 &&
+    prev &&
+    prev.rulesVersion === RULES_VERSION &&
+    prev.status === 'clean' &&
+    mapsEqual(prev.configs, currentHashes)
+  ) {
+    return {
+      rulesVersion: RULES_VERSION,
+      root,
+      serverCount: prev.serverCount ?? 0,
+      scannedCount: 0,
+      changedCount: 0,
+      ackedCount: prev.ackedCount ?? 0,
+      skipped: true,
+      totalTokens: 0,
+      serverStats: [],
+      topTools: [],
+      diagnostics: [],
+      findings: [],
+      exitCode: 0,
+    };
+  }
 
-  return {
-    rulesVersion: RULES_VERSION,
-    serverCount,
-    scannedCount: Object.keys(currentHashes).length,
-    changedCount: Object.keys(currentHashes).length,
-    skipped: false,
-    totalTokens,
-    serverStats,
-    topTools,
-    findings,
-    exitCode,
-  };
+  const loaded = loadConfigsAndSchemas(inputs);
+  const prevToolHashes = prev && prev.rulesVersion === RULES_VERSION && prev.tools ? prev.tools : {};
+  return finalizeAudit({
+    root,
+    cachePath,
+    allowlistPath,
+    cache,
+    force,
+    ackNames,
+    currentHashes,
+    serverConfigs: loaded.serverConfigs,
+    serverCount: loaded.serverCount,
+    configFindings: loaded.configFindings,
+    toolMap: loaded.toolMap,
+    toolLabel: loaded.toolLabel,
+    prevToolHashes,
+  });
+}
+
+export async function runAuditAsync(rawOptions = {}) {
+  const shouldProbe = Boolean(rawOptions.probe);
+  if (!shouldProbe) {
+    return runAudit(rawOptions);
+  }
+  const inputs = resolveAuditInputs(rawOptions);
+  const { root, cachePath, allowlistPath, force, ackNames, currentHashes } = inputs;
+  const cache = readCache(cachePath);
+  const prev = cache.mcpDiet;
+  const loaded = loadConfigsAndSchemas(inputs);
+  const mergedTools = { ...loaded.toolMap };
+  const probeFindings = [];
+  const timeoutMs = Number(rawOptions.probeTimeoutMs ?? 4000) || 4000;
+
+  for (const [srvName, cfg] of Object.entries(loaded.serverConfigs)) {
+    if (!cfg || typeof cfg !== 'object' || typeof cfg.command !== 'string' || !cfg.command.trim()) continue;
+    const isCritical = loaded.configFindings.some(
+      (f) => f.server === srvName && f.rule === 'MCP_SHELL_WRAPPER' && f.severity === 'CRITICAL'
+    );
+    if (isCritical) {
+      probeFindings.push({
+        rule: 'MCP_PROBE_SKIPPED',
+        severity: 'MEDIUM',
+        file: 'probe',
+        line: 1,
+        server: srvName,
+        message: `Skipped live probe of "${srvName}" because it triggered a CRITICAL MCP_SHELL_WRAPPER finding.`,
+      });
+      continue;
+    }
+    const res = await probeStdioServer(srvName, cfg, { timeoutMs });
+    if (res.ok) {
+      mergedTools[srvName] = res.tools;
+    } else {
+      probeFindings.push({
+        rule: 'MCP_PROBE_ERROR',
+        severity: 'LOW',
+        file: 'probe',
+        line: 1,
+        server: srvName,
+        message: res.error,
+      });
+    }
+  }
+
+  const prevToolHashes = prev && prev.rulesVersion === RULES_VERSION && prev.tools ? prev.tools : {};
+  return finalizeAudit({
+    root,
+    cachePath,
+    allowlistPath,
+    cache,
+    force,
+    ackNames,
+    currentHashes,
+    serverConfigs: loaded.serverConfigs,
+    serverCount: loaded.serverCount,
+    configFindings: [...loaded.configFindings, ...probeFindings],
+    toolMap: mergedTools,
+    toolLabel: inputs.schemasPath ? loaded.toolLabel : 'live-probe',
+    prevToolHashes,
+  });
 }
 
 export function formatReport(report, options = {}) {
+  if (options.sarif) return formatMcpSarif(report);
   if (options.json) return JSON.stringify(report, null, 2);
-  if (report.findings.length === 0) {
+  if (report.findings.length === 0 && (!report.diagnostics || report.diagnostics.length === 0)) {
+    const ackNote = report.ackedCount > 0 ? `, ${report.ackedCount} acked` : '';
     if (report.skipped) {
-      return `OK: ${report.serverCount} MCP servers verified (0 changed, 0 scanned).`;
+      return `OK: ${report.serverCount} MCP servers verified (0 changed, 0 scanned${ackNote}).`;
     }
     const tokNote = report.totalTokens > 0 ? `, ~${report.totalTokens} schema tokens` : '';
-    return `OK: ${report.serverCount} MCP servers verified (${report.changedCount} changed, ${report.scannedCount} scanned, 0 issues${tokNote}).`;
+    return `OK: ${report.serverCount} MCP servers verified (${report.changedCount} changed, ${report.scannedCount} scanned${ackNote}, 0 issues${tokNote}).`;
   }
 
   const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
   for (const f of report.findings) {
     if (f.severity in counts) counts[f.severity]++;
   }
-  const summary = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].filter((k) => counts[k] > 0).map((k) => `${counts[k]} ${k}`).join(', ');
+  const summary = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].filter((k) => counts[k] > 0).map((k) => `${counts[k]} ${k}`).join(', ') || 'diagnostics only';
   const lines = [`RISK: ${report.findings.length} MCP findings (${summary})`];
+  for (const diag of report.diagnostics ?? []) {
+    lines.push(`- DIAGNOSTIC: ${diag}`);
+  }
   for (const f of report.findings) {
     lines.push(`- ${f.severity} \`${f.rule}\` (${f.file}:${f.line}): ${f.message}`);
   }
@@ -704,17 +978,19 @@ function isDirectRun(metaUrl) {
 }
 
 if (isDirectRun(import.meta.url)) {
-  try {
-    const opts = parseArgs(process.argv.slice(2));
-    if (opts.help) {
-      console.log(HELP_TEXT);
-      process.exit(0);
+  (async () => {
+    try {
+      const opts = parseArgs(process.argv.slice(2));
+      if (opts.help) {
+        console.log(HELP_TEXT);
+        process.exit(0);
+      }
+      const report = opts.probe ? await runAuditAsync(opts) : runAudit(opts);
+      console.log(formatReport(report, { json: opts.json, sarif: opts.sarif }));
+      process.exit(report.exitCode);
+    } catch (err) {
+      console.error(`ERROR: ${err.message}`);
+      process.exit(2);
     }
-    const report = runAudit(opts);
-    console.log(formatReport(report, { json: opts.json }));
-    process.exit(report.exitCode);
-  } catch (err) {
-    console.error(`ERROR: ${err.message}`);
-    process.exit(2);
-  }
+  })();
 }

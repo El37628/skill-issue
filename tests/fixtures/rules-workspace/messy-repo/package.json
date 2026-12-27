@@ -1,0 +1,7 @@
+{
+  "name": "messy-rules-fixture",
+  "private": true,
+  "scripts": {
+    "lint": "echo lint"
+  }
+}

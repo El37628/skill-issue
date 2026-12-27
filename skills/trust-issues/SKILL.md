@@ -16,6 +16,8 @@ Offline static auditor and tamper detector for installed agent skills. All inspe
    - Custom directory: `node <skill-dir>/scripts/scan.mjs --skills-dir <path>`
    - Hash-pin a reviewed non-critical skill: `node <skill-dir>/scripts/scan.mjs --ack <skill-name>`
    - Capability scorecard & escalation diffs: add `--diff`
+   - Audit untrusted repo auto-exec hooks (`.claude`, `.cursor`, `.vscode`, `.git/hooks`): add `--repo-hooks`
+   - CI severity gate (`low|medium|high|critical`): add `--fail-on <severity>`
    - SARIF 2.1.0 output for CI Code Scanning: add `--sarif`
    - Full rescan / JSON output: add `--force` or `--json`
 2. If stdout starts with `OK:`, stop immediately and report the single-line summary. Do not open clean skills.

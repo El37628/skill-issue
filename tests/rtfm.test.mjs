@@ -396,4 +396,89 @@ describe('rtfm', () => {
     assert.ok(badReport.findings.some((f) => f.rule === 'CJS_REQUIRE_ESM'));
     assert.ok(badReport.findings.some((f) => f.rule === 'TYPE_IMPORT_IN_JS'));
   });
+
+  it('handles NodeNext .js->.d.ts barrels, ambient declare module, typesVersions, pnpm store, and export= namespaces', () => {
+    const root = makeTempDir();
+
+    // 1. NodeNext .d.ts barrel re-exporting via .js + type kind propagation
+    const barrelDir = path.join(root, 'node_modules', 'nodenext-pkg');
+    fs.mkdirSync(barrelDir, { recursive: true });
+    fs.writeFileSync(path.join(barrelDir, 'package.json'), JSON.stringify({ name: 'nodenext-pkg', version: '1.0.0', types: './index.d.ts' }), 'utf8');
+    fs.writeFileSync(path.join(barrelDir, 'index.d.ts'), "export * from './mid.js';\nexport { LeafConfig } from './leaf.js';\n", 'utf8');
+    fs.writeFileSync(path.join(barrelDir, 'mid.d.ts'), "export * from './leaf.js';\n", 'utf8');
+    fs.writeFileSync(path.join(barrelDir, 'leaf.d.ts'), 'export declare function runLeaf(cfg: LeafConfig): void;\nexport interface LeafConfig { mode: string; }\n', 'utf8');
+
+    const jsConsumer = path.join(root, 'consumer.js');
+    fs.writeFileSync(jsConsumer, "import { runLeaf, LeafConfig } from 'nodenext-pkg';\nexport { runLeaf, LeafConfig };\n", 'utf8');
+    const barrelRep = runCheck({ root, files: [jsConsumer], noGoDoc: true });
+    assert.ok(!barrelRep.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('runLeaf')));
+    assert.ok(barrelRep.findings.some((f) => f.rule === 'TYPE_IMPORT_IN_JS' && f.message.includes('LeafConfig')));
+    const leafSig = lookupSignature(root, 'nodenext-pkg', 'runLeaf');
+    assert.equal(leafSig.found, true);
+    assert.match(leafSig.signatures[0], /runLeaf\(cfg: LeafConfig\): void/);
+
+    // 2. Ambient declare module + subpath
+    const ambDir = path.join(root, 'node_modules', 'ambient-lib');
+    fs.mkdirSync(ambDir, { recursive: true });
+    fs.writeFileSync(path.join(ambDir, 'package.json'), JSON.stringify({ name: 'ambient-lib', version: '2.0.0', types: './index.d.ts', exports: { '.': './index.js' } }), 'utf8');
+    fs.writeFileSync(
+      path.join(ambDir, 'index.d.ts'),
+      [
+        "declare module 'ambient-lib' {",
+        '  export function makeAmb(): string;',
+        '}',
+        "declare module 'ambient-lib/extra' {",
+        '  export function extraHelper(): number;',
+        '}',
+      ].join('\n'),
+      'utf8'
+    );
+    const ambConsumer = path.join(root, 'amb.ts');
+    fs.writeFileSync(ambConsumer, "import { makeAmb } from 'ambient-lib';\nimport { extraHelper } from 'ambient-lib/extra';\nexport { makeAmb, extraHelper };\n", 'utf8');
+    const ambRep = runCheck({ root, files: [ambConsumer], noGoDoc: true });
+    assert.equal(ambRep.exitCode, 0, formatReport(ambRep));
+    const ambSig = lookupSignature(root, 'ambient-lib', 'makeAmb');
+    assert.equal(ambSig.found, true);
+    assert.match(ambSig.signatures[0], /makeAmb\(\): string/);
+
+    // 3. typesVersions fallback
+    const tvDir = path.join(root, 'node_modules', 'tv-pkg');
+    fs.mkdirSync(path.join(tvDir, 'types'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tvDir, 'package.json'),
+      JSON.stringify({ name: 'tv-pkg', version: '1.0.0', typesVersions: { '*': { '*': ['types/main.d.ts'] } } }),
+      'utf8'
+    );
+    fs.writeFileSync(path.join(tvDir, 'types', 'main.d.ts'), 'export declare const tvOk: boolean;\n', 'utf8');
+    const tvConsumer = path.join(root, 'tv.ts');
+    fs.writeFileSync(tvConsumer, "import { tvOk, tvNope } from 'tv-pkg';\nexport { tvOk, tvNope };\n", 'utf8');
+    const tvRep = runCheck({ root, files: [tvConsumer], noGoDoc: true });
+    assert.ok(!tvRep.findings.some((f) => f.message.includes('Symbol "tvOk"')));
+    assert.ok(tvRep.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('tvNope')));
+
+    // 4. pnpm hidden store (.pnpm/node_modules)
+    const pnpmPkg = path.join(root, 'node_modules', '.pnpm', 'node_modules', 'pnpm-lib');
+    fs.mkdirSync(pnpmPkg, { recursive: true });
+    fs.writeFileSync(path.join(pnpmPkg, 'package.json'), JSON.stringify({ name: 'pnpm-lib', version: '3.0.0', types: './index.d.ts' }), 'utf8');
+    fs.writeFileSync(path.join(pnpmPkg, 'index.d.ts'), 'export declare function fromPnpm(): void;\n', 'utf8');
+    const pnpmConsumer = path.join(root, 'pnpm.ts');
+    fs.writeFileSync(pnpmConsumer, "import { fromPnpm } from 'pnpm-lib';\nexport { fromPnpm };\n", 'utf8');
+    const pnpmRep = runCheck({ root, files: [pnpmConsumer], noGoDoc: true });
+    assert.equal(pnpmRep.exitCode, 0, formatReport(pnpmRep));
+
+    // 5. export = Widget + declare namespace Widget
+    const widgetDir = path.join(root, 'node_modules', 'widget-lib');
+    fs.mkdirSync(widgetDir, { recursive: true });
+    fs.writeFileSync(path.join(widgetDir, 'package.json'), JSON.stringify({ name: 'widget-lib', version: '1.0.0', types: './index.d.ts' }), 'utf8');
+    fs.writeFileSync(
+      path.join(widgetDir, 'index.d.ts'),
+      'declare function Widget(): void;\ndeclare namespace Widget {\n  export function create(): void;\n  export interface Opts { a: number; }\n}\nexport = Widget;\n',
+      'utf8'
+    );
+    const widgetConsumer = path.join(root, 'widget.ts');
+    fs.writeFileSync(widgetConsumer, "import Widget, { create, missingFn } from 'widget-lib';\nexport { Widget, create, missingFn };\n", 'utf8');
+    const widgetRep = runCheck({ root, files: [widgetConsumer], noGoDoc: true });
+    assert.ok(!widgetRep.findings.some((f) => f.message.includes('Symbol "create"')));
+    assert.ok(widgetRep.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('missingFn')));
+  });
 });

@@ -160,7 +160,7 @@ describe('token-diet', () => {
       force: true,
     });
     assert.equal(report.errors.length, 0);
-    assert.ok(report.promptResults.length === 4);
+    assert.ok(report.promptResults.length === 5);
     assert.equal(report.promptResults[0].name, 'trust-issues');
     assert.equal(report.promptResults[0].verdict, 'LIKELY_TRIGGER');
 
@@ -333,16 +333,18 @@ describe('token-diet', () => {
     assert.match(formatReport(dietReport), /references\/api-reference\.md/);
     assert.ok(planSkillDiet({ body: '# Hi\n', bodyStartLine: 1 }, 'SKILL.md', estimateTokens).moves.length === 0);
 
-    // 2. --eval-suite pass & fail
+    // 2. --eval-suite pass & fail (all 5 skills)
     const suiteFile = path.join(dietRoot, 'eval.json');
     fs.writeFileSync(suiteFile, JSON.stringify([
       { prompt: 'security audit my installed skills and lockfile hash', expect: 'trust-issues', forbid: ['token-diet'] },
       { prompt: 'lint SKILL.md YAML frontmatter token budget', expect: 'token-diet' },
       { prompt: 'check package.json dependency drift TypeScript exports', expect: 'rtfm' },
+      { prompt: 'audit MCP server config and tool schema poisoning', expect: 'mcp-diet' },
+      { prompt: 'verify AGENTS.md and CLAUDE.md repository rule files for stale references', expect: 'rules-diet' },
     ]), 'utf8');
     const passSuite = runLint({ root: makeTempDir(), skillsDir: path.join(REPO_ROOT, 'skills'), evalSuite: suiteFile, force: true });
     assert.equal(passSuite.exitCode, 0, formatReport(passSuite));
-    assert.equal(passSuite.evalResults.passed, 3);
+    assert.equal(passSuite.evalResults.passed, 5);
 
     const failSuiteFile = path.join(dietRoot, 'eval-fail.json');
     fs.writeFileSync(failSuiteFile, JSON.stringify([

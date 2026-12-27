@@ -177,6 +177,10 @@ export function findPackageDir(startDir, pkgName) {
     if (fs.existsSync(path.join(candidate, 'package.json'))) {
       return candidate;
     }
+    const pnpmCandidate = path.join(cur, 'node_modules', '.pnpm', 'node_modules', ...segs);
+    if (fs.existsSync(path.join(pnpmCandidate, 'package.json'))) {
+      return pnpmCandidate;
+    }
     const parent = path.dirname(cur);
     if (parent === cur) return null;
     cur = parent;
@@ -254,6 +258,109 @@ export function matchSubpathExport(exportsMap, subpath) {
     }
   }
   return { matched: false, key: null, target: null };
+}
+
+function resolveRelativeDtsTarget(dir, spec, fromDts = true) {
+  const abs = path.resolve(dir, spec);
+  if (fromDts && /\.[mc]?js$/i.test(abs)) {
+    const dtsMapped = abs.replace(/\.([mc])?js$/i, '.d.$1ts');
+    const foundMapped = resolveCandidateFile(dtsMapped, ['.d.ts', '.d.mts', '.d.cts']);
+    if (foundMapped) return foundMapped;
+  }
+  return resolveCandidateFile(abs);
+}
+
+function resolveTypesVersionsTarget(pkgDir, pkgJson, subpath) {
+  const tv = pkgJson?.typesVersions;
+  if (!tv || typeof tv !== 'object' || Array.isArray(tv)) return null;
+  const keys = Object.keys(tv);
+  if (keys.length === 0) return null;
+  const table = tv['*'] && typeof tv['*'] === 'object' ? tv['*'] : tv[keys[0]];
+  if (!table || typeof table !== 'object') return null;
+
+  const normalized = subpath === '.' ? 'index' : subpath.replace(/^\.\//, '');
+  const candidates = [];
+  if (normalized in table) candidates.push({ targets: table[normalized], wildcard: undefined });
+  if (subpath === '.' && '.' in table) candidates.push({ targets: table['.'], wildcard: undefined });
+  for (const [pattern, targets] of Object.entries(table)) {
+    if (!pattern.includes('*')) continue;
+    const [prefix, suffix] = pattern.split('*');
+    if (subpath !== '.' && normalized.startsWith(prefix) && normalized.endsWith(suffix)) {
+      candidates.push({
+        targets,
+        wildcard: normalized.slice(prefix.length, normalized.length - suffix.length),
+      });
+    } else if (subpath === '.' && pattern === '*') {
+      candidates.push({ targets, wildcard: 'index' });
+    }
+  }
+  for (const entry of candidates) {
+    if (!Array.isArray(entry.targets)) continue;
+    for (const rawTarget of entry.targets) {
+      if (typeof rawTarget !== 'string') continue;
+      const substituted = entry.wildcard !== undefined ? rawTarget.replace('*', entry.wildcard) : rawTarget;
+      const found = resolveCandidateFile(path.resolve(pkgDir, substituted), ['.d.ts', '.d.mts', '.d.cts']);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+export function extractAmbientModules(text) {
+  const modules = new Map();
+  const re = /(?:^|\n)\s*declare\s+module\s+['"]([^'"]+)['"]\s*\{/g;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    const modName = m[1];
+    const openIdx = text.indexOf('{', m.index);
+    if (openIdx === -1) continue;
+    let depth = 0;
+    let closeIdx = -1;
+    for (let i = openIdx; i < text.length; i++) {
+      if (text[i] === '{') depth++;
+      else if (text[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx !== -1) {
+      const body = text.slice(openIdx + 1, closeIdx);
+      const prev = modules.get(modName) ?? '';
+      modules.set(modName, prev ? `${prev}\n${body}` : body);
+    }
+  }
+  return modules;
+}
+
+function extractSymbolsFromText(text, targetSymbols, targetKinds) {
+  const declRe = /^\s*(?:export\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
+  let m;
+  while ((m = declRe.exec(text)) !== null) {
+    const kw = m[1];
+    const sym = m[2];
+    targetSymbols.add(sym);
+    const kind = kw === 'interface' || kw === 'type' ? 'type' : 'value';
+    if (!targetKinds.has(sym) || kind === 'value') {
+      targetKinds.set(sym, kind);
+    }
+  }
+  if (/^\s*export\s+default\b/m.test(text)) {
+    targetSymbols.add('default');
+    targetKinds.set('default', 'value');
+  }
+  const braceRe = /^\s*export\s+(type\s+)?\{([^}]*)\}(?:\s*from\s+['"]([^'"]+)['"])?/gm;
+  while ((m = braceRe.exec(text)) !== null) {
+    const isTypeExport = Boolean(m[1]);
+    for (const s of parseNamedSpecifiers(m[2])) {
+      targetSymbols.add(s.exported);
+      if (!targetKinds.has(s.exported)) {
+        targetKinds.set(s.exported, isTypeExport ? 'type' : 'value');
+      }
+    }
+  }
 }
 
 function resolveCandidateFile(basePath, extensions = ['.d.ts', '.d.mts', '.d.cts', '.ts', '.js', '.mjs', '.cjs']) {
@@ -423,6 +530,8 @@ export function resolveDtsEntryForSubpath(pkgDir, pkgJson, subpath, exportsMap) 
         if (found) return { matched: true, file: found };
       }
     }
+    const tvRoot = resolveTypesVersionsTarget(pkgDir, pkgJson, '.');
+    if (tvRoot) return { matched: true, file: tvRoot };
     const idxDts = resolveCandidateFile(path.join(pkgDir, 'index.d.ts'), ['.d.ts', '.d.mts', '.d.cts']);
     if (idxDts) return { matched: true, file: idxDts };
     for (const jf of [pkgJson.module, pkgJson.main]) {
@@ -436,6 +545,8 @@ export function resolveDtsEntryForSubpath(pkgDir, pkgJson, subpath, exportsMap) 
     return { matched: true, file: null };
   }
 
+  const tvSub = resolveTypesVersionsTarget(pkgDir, pkgJson, subpath);
+  if (tvSub) return { matched: true, file: tvSub };
   const subRel = subpath.startsWith('./') ? subpath.slice(2) : subpath;
   const candidate = resolveCandidateFile(path.resolve(pkgDir, subRel), ['.d.ts', '.d.mts', '.d.cts', '.mjs', '.js', '.cjs']);
   return { matched: true, file: candidate };
@@ -465,13 +576,17 @@ function hasRequireCondition(exportsField) {
 
 export function extractExportsDetailed(entryFile, options = {}) {
   const visited = options.visited ?? new Set();
+  const fileCache = options.fileCache ?? new Map();
   const root = options.root ?? null;
+  const pkgName = options.pkgName ?? null;
+  const subpath = options.subpath ?? '.';
   const symbols = new Set();
   const symbolKinds = new Map();
+  const ambientModules = new Map();
   let complete = true;
 
   if (!entryFile || !fs.existsSync(entryFile)) {
-    return { symbols, symbolKinds, complete: false };
+    return { symbols, symbolKinds, ambientModules, complete: false };
   }
   let realFile;
   try {
@@ -479,8 +594,11 @@ export function extractExportsDetailed(entryFile, options = {}) {
   } catch {
     realFile = path.resolve(entryFile);
   }
+  if (fileCache.has(realFile)) {
+    return fileCache.get(realFile);
+  }
   if (visited.has(realFile)) {
-    return { symbols, symbolKinds, complete: true };
+    return { symbols, symbolKinds, ambientModules, complete: true };
   }
   visited.add(realFile);
 
@@ -488,12 +606,13 @@ export function extractExportsDetailed(entryFile, options = {}) {
   try {
     raw = fs.readFileSync(realFile, 'utf8');
   } catch {
-    return { symbols, symbolKinds, complete: false };
+    return { symbols, symbolKinds, ambientModules, complete: false };
   }
 
   const text = stripCommentsPreserveLines(raw);
   const dir = path.dirname(realFile);
-  const isJsFile = /\.[mc]?js$|\.jsx$/i.test(realFile) && !isDtsFile(realFile);
+  const fromDts = isDtsFile(realFile);
+  const isJsFile = /\.[mc]?js$|\.jsx$/i.test(realFile) && !fromDts;
 
   const declRe = /^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
   let m;
@@ -511,6 +630,28 @@ export function extractExportsDetailed(entryFile, options = {}) {
     symbolKinds.set('default', 'value');
   }
 
+  // Ambient `declare module '<name>' { ... }` blocks
+  const foundAmbient = extractAmbientModules(text);
+  const expectedAmbient = pkgName
+    ? (subpath && subpath !== '.' ? `${pkgName}/${subpath.replace(/^\.\//, '')}` : pkgName)
+    : null;
+  for (const [modName, body] of foundAmbient.entries()) {
+    const modSymbols = new Set();
+    const modKinds = new Map();
+    extractSymbolsFromText(body, modSymbols, modKinds);
+    if (modSymbols.size > 0) {
+      ambientModules.set(modName, { symbols: modSymbols, symbolKinds: modKinds, complete: true });
+      if (expectedAmbient && modName === expectedAmbient) {
+        for (const sym of modSymbols) {
+          symbols.add(sym);
+          if (modKinds.has(sym) && (!symbolKinds.has(sym) || modKinds.get(sym) === 'value')) {
+            symbolKinds.set(sym, modKinds.get(sym));
+          }
+        }
+      }
+    }
+  }
+
   const starAsRe = /^\s*export\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]/gm;
   while ((m = starAsRe.exec(text)) !== null) {
     symbols.add(m[2]);
@@ -521,9 +662,9 @@ export function extractExportsDetailed(entryFile, options = {}) {
   while ((m = starRe.exec(text)) !== null) {
     const spec = m[1];
     if (spec.startsWith('.')) {
-      const target = resolveCandidateFile(path.resolve(dir, spec));
+      const target = resolveRelativeDtsTarget(dir, spec, fromDts);
       if (target) {
-        const sub = extractExportsDetailed(target, { visited, root });
+        const sub = extractExportsDetailed(target, { visited, fileCache, root });
         for (const sym of sub.symbols) {
           if (sym !== 'default') {
             symbols.add(sym);
@@ -532,19 +673,24 @@ export function extractExportsDetailed(entryFile, options = {}) {
             }
           }
         }
+        if (sub.ambientModules) {
+          for (const [k, v] of sub.ambientModules.entries()) {
+            if (!ambientModules.has(k)) ambientModules.set(k, v);
+          }
+        }
         if (!sub.complete) complete = false;
       } else {
         complete = false;
       }
     } else if (root) {
-      const { pkgName, subpath } = splitModuleSpecifier(spec);
-      const extDir = findPackageDir(root, pkgName);
+      const { pkgName: extPkgName, subpath: extSub } = splitModuleSpecifier(spec);
+      const extDir = findPackageDir(root, extPkgName);
       if (extDir) {
         const extPkg = parsePackageJson(path.join(extDir, 'package.json'));
         const extExportsMap = extPkg.ok ? extractExportSubpaths(extPkg.raw.exports) : null;
-        const extEntry = extPkg.ok ? resolveDtsEntryForSubpath(extDir, extPkg.raw, subpath, extExportsMap) : { file: null };
+        const extEntry = extPkg.ok ? resolveDtsEntryForSubpath(extDir, extPkg.raw, extSub, extExportsMap) : { file: null };
         if (extEntry.file) {
-          const sub = extractExportsDetailed(extEntry.file, { visited, root });
+          const sub = extractExportsDetailed(extEntry.file, { visited, fileCache, root, pkgName: extPkgName, subpath: extSub });
           for (const sym of sub.symbols) {
             if (sym !== 'default') {
               symbols.add(sym);
@@ -568,10 +714,20 @@ export function extractExportsDetailed(entryFile, options = {}) {
   const braceRe = /^\s*export\s+(type\s+)?\{([^}]*)\}(?:\s*from\s+['"]([^'"]+)['"])?/gm;
   while ((m = braceRe.exec(text)) !== null) {
     const isTypeExport = Boolean(m[1]);
+    const fromSpec = m[3];
+    let sourceKinds = null;
+    if (fromDts && fromSpec && fromSpec.startsWith('.')) {
+      const target = resolveRelativeDtsTarget(dir, fromSpec, true);
+      if (target) {
+        const sub = extractExportsDetailed(target, { visited, fileCache, root });
+        sourceKinds = sub.symbolKinds ?? null;
+      }
+    }
     for (const s of parseNamedSpecifiers(m[2])) {
       symbols.add(s.exported);
-      if (!symbolKinds.has(s.exported)) {
-        symbolKinds.set(s.exported, isTypeExport ? 'type' : 'value');
+      const inferredKind = isTypeExport ? 'type' : (sourceKinds?.get(s.local) ?? 'value');
+      if (!symbolKinds.has(s.exported) || inferredKind === 'type') {
+        symbolKinds.set(s.exported, inferredKind);
       }
     }
   }
@@ -602,7 +758,9 @@ export function extractExportsDetailed(entryFile, options = {}) {
     if (!cjs.complete) complete = false;
   }
 
-  return { symbols, symbolKinds, complete };
+  const result = { symbols, symbolKinds, ambientModules, complete };
+  fileCache.set(realFile, result);
+  return result;
 }
 
 export function extractDtsExports(entryFile, visited = new Set()) {
@@ -659,8 +817,8 @@ export function inspectNodePackage(root, pkgName) {
   }
 
   const rootExtracted = rootEntry.file
-    ? extractExportsDetailed(rootEntry.file, { root })
-    : { symbols: new Set(), symbolKinds: new Map(), complete: false };
+    ? extractExportsDetailed(rootEntry.file, { root, pkgName, subpath: '.' })
+    : { symbols: new Set(), symbolKinds: new Map(), ambientModules: new Map(), complete: false };
 
   const isEsmOnly = Boolean(
     parsed.raw.type === 'module' &&
@@ -670,6 +828,28 @@ export function inspectNodePackage(root, pkgName) {
 
   const subpathSymbols = new Map([['.', rootExtracted.symbols]]);
   const subpathMeta = new Map([['.', rootExtracted]]);
+  const ambientSubpaths = new Set();
+
+  if (rootExtracted.ambientModules) {
+    const prefix = `${pkgName}/`;
+    for (const [modName, modMeta] of rootExtracted.ambientModules.entries()) {
+      if (modName === pkgName) {
+        for (const sym of modMeta.symbols) {
+          rootExtracted.symbols.add(sym);
+          if (modMeta.symbolKinds?.has(sym)) {
+            rootExtracted.symbolKinds.set(sym, modMeta.symbolKinds.get(sym));
+          }
+        }
+      } else if (modName.startsWith(prefix)) {
+        const subKey = `./${modName.slice(prefix.length)}`;
+        ambientSubpaths.add(subKey);
+        if (!subpathMeta.has(subKey)) {
+          subpathSymbols.set(subKey, modMeta.symbols);
+          subpathMeta.set(subKey, modMeta);
+        }
+      }
+    }
+  }
 
   if (exportsMap) {
     for (const key of exportsMap.keys()) {
@@ -680,8 +860,8 @@ export function inspectNodePackage(root, pkgName) {
         if (te.file) entry = te;
       }
       const extracted = entry.file
-        ? extractExportsDetailed(entry.file, { root })
-        : { symbols: new Set(), complete: false };
+        ? extractExportsDetailed(entry.file, { root, pkgName, subpath: key })
+        : { symbols: new Set(), symbolKinds: new Map(), ambientModules: new Map(), complete: false };
       subpathSymbols.set(key, extracted.symbols);
       subpathMeta.set(key, extracted);
     }
@@ -699,6 +879,7 @@ export function inspectNodePackage(root, pkgName) {
     exportsList,
     symbols: rootExtracted.symbols,
     symbolKinds: rootExtracted.symbolKinds ?? new Map(),
+    ambientSubpaths,
     isEsmOnly,
     complete: rootExtracted.complete,
     subpathSymbols,

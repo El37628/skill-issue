@@ -64,7 +64,7 @@ export {
   lookupSignature,
 };
 
-export const RULES_VERSION = '2.0.0';
+export const RULES_VERSION = '2.1.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const MANIFEST_NAMES = [
@@ -425,7 +425,7 @@ export function checkSourceFileDrift(filePath, root, nodePackages, options = {})
       });
     }
 
-    if (pkgInfo.exportsMap) {
+    if (pkgInfo.exportsMap && !pkgInfo.ambientSubpaths?.has(imp.subpath)) {
       const subMatch = matchSubpathExport(pkgInfo.exportsMap, imp.subpath);
       if (!subMatch.matched) {
         findings.push({
@@ -446,7 +446,7 @@ export function checkSourceFileDrift(filePath, root, nodePackages, options = {})
         const te = resolveDtsEntryForSubpath(pkgInfo.typesPkgDir, pkgInfo.typesPkgJson, imp.subpath, extractExportSubpaths(pkgInfo.typesPkgJson.exports));
         if (te.file) entry = te;
       }
-      meta = entry.file ? extractExportsDetailed(entry.file, { root }) : { symbols: new Set(), symbolKinds: new Map(), complete: false };
+      meta = entry.file ? extractExportsDetailed(entry.file, { root, pkgName: imp.pkgName, subpath: imp.subpath }) : { symbols: new Set(), symbolKinds: new Map(), complete: false };
       if (pkgInfo.subpathMeta) pkgInfo.subpathMeta.set(imp.subpath, meta);
       if (pkgInfo.subpathSymbols) pkgInfo.subpathSymbols.set(imp.subpath, meta.symbols);
     }

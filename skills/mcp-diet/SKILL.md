@@ -6,7 +6,7 @@ description: Inspects MCP server configuration files and tool JSON schemas for t
 
 # mcp-diet
 
-Offline auditor for MCP server definitions and `tools/list` schema snapshots. Run `scripts/audit.mjs` first so raw JSON configs and large tool schemas stay out of context.
+Offline auditor for MCP server definitions (JSON and Codex `.codex/config.toml`) and `tools/list` schema snapshots. Run `scripts/audit.mjs` first so raw configs and large tool schemas stay out of context.
 
 ## Workflow
 
@@ -14,6 +14,9 @@ Offline auditor for MCP server definitions and `tools/list` schema snapshots. Ru
    - Workspace MCP configs: `node <skill-dir>/scripts/audit.mjs`
    - User-global MCP configs: `node <skill-dir>/scripts/audit.mjs --global`
    - Specific config / tool snapshot: `node <skill-dir>/scripts/audit.mjs --config <path> --schemas <tools.json>`
+   - Opt-in live stdio `tools/list` probe (safe servers only): add `--probe` (optional `--probe-timeout <ms>`)
+   - Pin a reviewed non-critical server fingerprint: add `--ack <server-name>`
+   - SARIF 2.1.0 output for CI Code Scanning: add `--sarif`
    - Force rescan / JSON output: add `--force` or `--json`
 2. If stdout starts with `OK:`, stop immediately and report the single-line summary.
 3. For flagged findings, address citations by rule:

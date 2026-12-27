@@ -1,10 +1,12 @@
 # AGENTS.md — skill-issue
 
 ## Project Identity
-`skill-issue` is a zero-dependency Agent Skills toolkit for AI coding agents, distributed via `npx skills add El37628/skill-issue`. It contains three self-contained skills backed by pure Node.js (`.mjs`) scripts:
-- **`trust-issues`** — Local skill security auditor & tamper detector.
+`skill-issue` is a zero-dependency Agent Skills toolkit for AI coding agents, distributed via `npx skills add El37628/skill-issue`. It contains five self-contained skills backed by pure Node.js (`.mjs`) scripts:
+- **`trust-issues`** — Local skill security auditor, repo hook checker & tamper detector.
 - **`token-diet`** — `SKILL.md` frontmatter linter, startup token-tax calculator & trigger collision debugger.
 - **`rtfm`** — Live API & dependency doc-drift detector against actually installed packages.
+- **`mcp-diet`** — Offline/opt-in-probe MCP server config & tool-schema auditor.
+- **`rules-diet`** — Repository instruction & rule-file auditor (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules`).
 
 ## Environment & Runtime Rules
 - **Primary Dev OS:** Windows Native (PowerShell). Every script must run identically on Windows Native and WSL2/Linux.
@@ -21,6 +23,8 @@ node --test
 node skills/trust-issues/scripts/scan.mjs --help
 node skills/token-diet/scripts/lint.mjs --help
 node skills/rtfm/scripts/check.mjs --help
+node skills/mcp-diet/scripts/audit.mjs --help
+node skills/rules-diet/scripts/lint-rules.mjs --help
 ```
 
 ## Non-Negotiable Engineering Invariants
@@ -33,7 +37,7 @@ node skills/rtfm/scripts/check.mjs --help
    - Only emit detailed findings (compact Markdown or `--json`) for `NEW`, `CHANGED`, `DRIFT`, or `RISK` items.
    - Instruct the agent in `SKILL.md` to run the script first and never manually read every installed skill into context.
 4. **Scanner-Safe `SKILL.md` Authoring:** Keep `SKILL.md` files concise and free of raw exploit strings, obfuscated snippets, or shell-pipe examples so automated registry scanners (`skills.sh`) do not false-positive your own security skill. Keep all detection heuristics inside `scripts/*.mjs`.
-5. **Read-Only by Default:** None of the three skills may silently delete or modify user skills or project files. They only write their own cache file under `.agents/` and report actionable findings.
+5. **Read-Only by Default:** None of the five skills may silently delete or modify user skills, MCP configs, or project files. They only write their own cache or allowlist files under `.agents/` and report actionable findings.
 
 ## Code Style & Testing Expectations
 - Keep each script cleanly separated into pure functions (parsing, hashing, rule evaluation, formatting) plus a thin CLI entry guarded by `import.meta.url` so `node --test` can import and test functions directly.

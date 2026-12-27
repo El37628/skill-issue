@@ -25,17 +25,26 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Run unit and fixture tests
         run: node --test
-      - name: Dogfood trust-issues --diff (fresh + cached)
+      - name: Dogfood trust-issues --diff (fresh + cached + SARIF)
         shell: bash
         run: |
           node skills/trust-issues/scripts/scan.mjs --skills-dir skills --diff --force
           node skills/trust-issues/scripts/scan.mjs --skills-dir skills --diff
+          node skills/trust-issues/scripts/scan.mjs --skills-dir skills --sarif --force | node -e "
+            const fs = require('node:fs');
+            const s = JSON.parse(fs.readFileSync(0, 'utf8'));
+            if (s.version !== '2.1.0' || s.runs[0].results.length !== 0) {
+              console.error('Unexpected SARIF output:', s);
+              process.exit(1);
+            }
+            console.log('OK: trust-issues SARIF 2.1.0 valid (0 results).');
+          "
       - name: Dogfood token-diet --strict (fresh + cached)
         shell: bash
         run: |
           node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict --force
           node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict
-      - name: Run 4-skill trigger eval suite
+      - name: Run 5-skill trigger eval suite
         shell: bash
         run: |
           EVAL_PATH="$(node -e "
@@ -47,11 +56,30 @@ jobs:
               { prompt: 'security audit installed skills and check lockfile hash tampering', expect: 'trust-issues' },
               { prompt: 'lint SKILL.md YAML frontmatter and shrink startup token budget', expect: 'token-diet' },
               { prompt: 'check package.json dependency drift and missing TypeScript exports', expect: 'rtfm' },
-              { prompt: 'audit MCP server config and tool schema poisoning', expect: 'mcp-diet' }
+              { prompt: 'audit MCP server config and tool schema poisoning', expect: 'mcp-diet' },
+              { prompt: 'verify AGENTS.md and CLAUDE.md repository rule files for stale references', expect: 'rules-diet' }
             ]));
             process.stdout.write(p);
           ")"
           node skills/token-diet/scripts/lint.mjs --skills-dir skills --eval-suite "$EVAL_PATH" --force
+      - name: Dogfood mcp-diet (clean config + SARIF)
+        shell: bash
+        run: |
+          node skills/mcp-diet/scripts/audit.mjs --config tests/fixtures/mcp-workspace/clean.mcp.json --force
+          node skills/mcp-diet/scripts/audit.mjs --config tests/fixtures/mcp-workspace/clean.mcp.json --sarif --force | node -e "
+            const fs = require('node:fs');
+            const s = JSON.parse(fs.readFileSync(0, 'utf8'));
+            if (s.version !== '2.1.0' || s.runs[0].tool.driver.name !== 'mcp-diet') {
+              console.error('Unexpected mcp-diet SARIF:', s);
+              process.exit(1);
+            }
+            console.log('OK: mcp-diet SARIF 2.1.0 valid.');
+          "
+      - name: Dogfood rules-diet (fresh + cached)
+        shell: bash
+        run: |
+          node skills/rules-diet/scripts/lint-rules.mjs --force
+          node skills/rules-diet/scripts/lint-rules.mjs
       - name: Verify zero node_modules in repository
         run: |
           node -e "

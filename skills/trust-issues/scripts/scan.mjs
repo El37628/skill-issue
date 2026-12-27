@@ -16,6 +16,7 @@ import {
   extractCapabilities,
   formatSarif,
 } from './capabilities.mjs';
+import { scanWorkspaceHooks } from './workspace-hooks.mjs';
 
 export {
   decodeObfuscatedPayloads,
@@ -26,9 +27,10 @@ export {
   diffCapabilities,
   extractCapabilities,
   formatSarif,
+  scanWorkspaceHooks,
 };
 
-export const RULES_VERSION = '2.0.0';
+export const RULES_VERSION = '2.1.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const ALLOWLIST_SCHEMA_VERSION = 1;
@@ -81,6 +83,8 @@ const HELP_TEXT = [
   '  --lockfile <path>    Lockfile path (default: <root>/skills-lock.json)',
   '  --force              Bypass cache and allowlist (or allow acknowledging CRITICAL skills)',
   '  --diff               Show capability profiles and escalation diffs on updated skills',
+  '  --repo-hooks         Audit untrusted repo auto-exec hooks (.claude, .cursor, .vscode, .git/hooks)',
+  '  --fail-on <severity> Exit 2 if findings meet or exceed severity (low|medium|high|critical)',
   '  --sarif              Emit SARIF 2.1.0 JSON for GitHub Code Scanning',
   '  --json               Emit compact JSON output',
   '  --help               Show this help message',
@@ -115,6 +119,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     lockfile: undefined,
     force: false,
     diff: false,
+    repoHooks: false,
+    failOn: null,
     sarif: false,
     json: false,
     help: false,
@@ -128,6 +134,13 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.force = true;
     } else if (arg === '--diff') {
       opts.diff = true;
+    } else if (arg === '--repo-hooks') {
+      opts.repoHooks = true;
+    } else if (arg === '--fail-on') {
+      opts.failOn = normalizeFailOn(readValueArg(argv, i, '--fail-on'));
+      i++;
+    } else if (arg.startsWith('--fail-on=')) {
+      opts.failOn = normalizeFailOn(arg.slice('--fail-on='.length));
     } else if (arg === '--sarif') {
       opts.sarif = true;
     } else if (arg === '--json') {
@@ -192,10 +205,20 @@ export function parseArgs(argv = process.argv.slice(2)) {
     lockfilePath,
     force: opts.force,
     diff: opts.diff,
+    repoHooks: opts.repoHooks,
+    failOn: opts.failOn,
     sarif: opts.sarif,
     json: opts.json,
     help: opts.help,
   };
+}
+
+function normalizeFailOn(raw) {
+  const val = String(raw ?? '').trim().toUpperCase();
+  if (!['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].includes(val)) {
+    throw new Error(`Invalid --fail-on value "${raw}". Expected low, medium, high, or critical.`);
+  }
+  return val;
 }
 
 function isInsideDir(candidate, baseDir) {
@@ -929,15 +952,18 @@ export function scanScriptContent(content, filePath = 'script') {
       const isHigh = (
         isCrit ||
         SCRIPT_PATTERNS.dynamicEvalRe.test(dec) ||
+        SCRIPT_PATTERNS.psInvokeExprRe.test(dec) ||
+        SCRIPT_PATTERNS.dynamicChildExecRe.test(dec) ||
         SCRIPT_PATTERNS.sensitiveHighRe.test(dec) ||
         SCRIPT_PATTERNS.webhookRe.test(dec) ||
         SCRIPT_PATTERNS.rawIpUrlRe.test(dec) ||
         MD_PATTERNS.promptInjectionRe.test(dec)
       );
-      if (isHigh) {
+      const isMed = !isHigh && SCRIPT_PATTERNS.netPrimitiveRe.test(dec);
+      if (isHigh || isMed) {
         addFinding(
           'DECODED_PAYLOAD_RISK',
-          isCrit ? 'CRITICAL' : 'HIGH',
+          isCrit ? 'CRITICAL' : (isHigh ? 'HIGH' : 'MEDIUM'),
           `Decoded ${payload.encoding} payload contains suspicious content (${dec.replace(/\s+/g, ' ').trim().slice(0, 72)}).`
         );
       }
@@ -1678,6 +1704,29 @@ export function runScan(rawOptions = {}) {
     }
   }
 
+  if (rawOptions.repoHooks) {
+    const hookFindings = scanWorkspaceHooks(root, scanScriptContent);
+    if (hookFindings.length > 0) {
+      hookFindings.sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0) || asciiCompare(a.file, b.file));
+      const counts = countBySeverity(hookFindings);
+      const severity = highestSeverity(hookFindings);
+      const trustScore = computeTrustScore(hookFindings);
+      flagged.push({
+        name: 'workspace-hooks',
+        status: 'REPO_HOOKS',
+        severity,
+        trustScore,
+        capabilities: null,
+        escalations: [],
+        counts,
+        findings: hookFindings,
+      });
+      for (const k of Object.keys(totalCounts)) {
+        totalCounts[k] += counts[k];
+      }
+    }
+  }
+
   cache.schemaVersion = CACHE_SCHEMA_VERSION;
   cache.trustIssues = {
     rulesVersion: RULES_VERSION,
@@ -1686,7 +1735,11 @@ export function runScan(rawOptions = {}) {
   writeCache(cachePath, cache);
 
   let exitCode = 0;
-  if (ackFailed || totalCounts.CRITICAL > 0 || totalCounts.HIGH > 0) {
+  if (rawOptions.failOn) {
+    const threshold = SEVERITY_ORDER[normalizeFailOn(rawOptions.failOn)];
+    const exceeded = Object.entries(totalCounts).some(([sev, cnt]) => cnt > 0 && (SEVERITY_ORDER[sev] ?? 0) >= threshold);
+    if (ackFailed || exceeded) exitCode = 2;
+  } else if (ackFailed || totalCounts.CRITICAL > 0 || totalCounts.HIGH > 0) {
     exitCode = 2;
   } else if (totalCounts.MEDIUM > 0 || totalCounts.LOW > 0 || diagnostics.length > 0) {
     exitCode = 1;

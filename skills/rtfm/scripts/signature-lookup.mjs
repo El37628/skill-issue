@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { inspectNodePackage, parsePackageJson, stripCommentsPreserveLines } from './node-inspector.mjs';
+import { extractAmbientModules, inspectNodePackage, isDtsFile, parsePackageJson, stripCommentsPreserveLines } from './node-inspector.mjs';
 import { discoverPythonVenv, inspectPythonVenv, normalizePyName } from './python-inspector.mjs';
 import { parseCargoLock, parseCargoToml } from './rust-inspector.mjs';
 
@@ -196,11 +196,17 @@ function collectDtsFiles(entryFile, visited = new Set(), out = []) {
   out.push({ file: real, text });
 
   const dir = path.dirname(real);
+  const fromDts = isDtsFile(real);
   const reExp = /^\s*export\s+(?:type\s+)?(?:\*|\{[^}]*\})\s+from\s+['"](\.[^'"]+)['"]/gm;
   let m;
   while ((m = reExp.exec(text)) !== null) {
-    const base = path.resolve(dir, m[1]);
-    for (const cand of [base, `${base}.d.ts`, `${base}.d.mts`, path.join(base, 'index.d.ts')]) {
+    const rawBase = path.resolve(dir, m[1]);
+    const candidates = [];
+    if (fromDts && /\.[mc]?js$/i.test(rawBase)) {
+      candidates.push(rawBase.replace(/\.([mc])?js$/i, '.d.$1ts'));
+    }
+    candidates.push(rawBase, `${rawBase}.d.ts`, `${rawBase}.d.mts`, path.join(rawBase, 'index.d.ts'));
+    for (const cand of candidates) {
       if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
         collectDtsFiles(cand, visited, out);
         break;
@@ -245,9 +251,19 @@ function lookupNodeSignature(root, pkgName, symbolName) {
   }
 
   const dtsFiles = collectDtsFiles(pkgInfo.entryFile);
+  const searchTexts = [];
+  for (const df of dtsFiles) {
+    searchTexts.push({ file: df.file, text: df.text });
+    const ambient = extractAmbientModules(df.text);
+    const modBody = ambient.get(pkgName);
+    if (modBody) {
+      searchTexts.push({ file: df.file, text: modBody });
+    }
+  }
+
   let signatures = [];
   let sourceFile = pkgInfo.entryFile;
-  for (const df of dtsFiles) {
+  for (const df of searchTexts) {
     const found = extractDtsSymbolDeclaration(df.text, symbolName);
     if (found.length > 0) {
       signatures = found;
@@ -265,7 +281,7 @@ function lookupNodeSignature(root, pkgName, symbolName) {
       const id = idMatch[1];
       if (seenRel.has(id) || relatedTypes.length >= 3) continue;
       seenRel.add(id);
-      for (const df of dtsFiles) {
+      for (const df of searchTexts) {
         const rel = extractDtsSymbolDeclaration(df.text, id);
         if (rel.length > 0) {
           relatedTypes.push(rel[0]);

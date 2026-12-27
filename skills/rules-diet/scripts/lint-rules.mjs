@@ -1,0 +1,583 @@
+#!/usr/bin/env node
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
+  detectDirectiveContradictions,
+  detectDuplicateRuleFiles,
+  formatRulesSarif,
+  scanRuleSecurity,
+} from './rules-security.mjs';
+
+export {
+  detectDirectiveContradictions,
+  detectDuplicateRuleFiles,
+  formatRulesSarif,
+  scanRuleSecurity,
+};
+
+export const RULES_VERSION = '1.0.0';
+
+const CACHE_SCHEMA_VERSION = 1;
+const DEFAULT_MAX_FILE_TOKENS = 2000;
+const DEFAULT_MAX_TOTAL_TOKENS = 6000;
+const DEFAULT_MAX_FILE_LINES = 300;
+const STRICT_MAX_FILE_TOKENS = 1200;
+const STRICT_MAX_TOTAL_TOKENS = 4000;
+const STRICT_MAX_FILE_LINES = 200;
+const MAX_RECURSIVE_DEPTH = 4;
+
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', 'target', '.agents', 'fixtures']);
+const ROOT_RULE_FILES = [
+  'AGENTS.md',
+  'CLAUDE.md',
+  'GEMINI.md',
+  '.cursorrules',
+  '.windsurfrules',
+  '.clinerules',
+  path.join('.github', 'copilot-instructions.md'),
+];
+const RULE_DIRS = [
+  { dir: path.join('.cursor', 'rules'), exts: new Set(['.mdc', '.md']) },
+  { dir: path.join('.github', 'instructions'), suffix: '.instructions.md' },
+  { dir: path.join('.gemini', 'rules'), exts: new Set(['.md']) },
+  { dir: path.join('.claude', 'rules'), exts: new Set(['.md']) },
+];
+const NESTED_RULE_NAMES = new Set(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']);
+const NEGATION_EXAMPLE_RE = /\b(?:never|do\s+not|don't|avoid|no\s+shared|e\.g\.|for\s+example|such\s+as|instead\s+of|placeholder|copies\s+only)\b/i;
+
+const SEVERITY_ORDER = {
+  CRITICAL: 4,
+  HIGH: 3,
+  MEDIUM: 2,
+  LOW: 1,
+};
+
+const HELP_TEXT = [
+  'Usage: node lint-rules.mjs [options]',
+  '',
+  'Audit repository instruction and rule files (AGENTS.md, CLAUDE.md, GEMINI.md,',
+  '.cursorrules, .cursor/rules, copilot-instructions.md) for stale references,',
+  'conflicting directives, duplicate bloat, and indirect prompt injection.',
+  '',
+  'Options:',
+  '  --root <dir>       Workspace root directory (default: current directory)',
+  '  --file <path>      Specific rule file to audit (repeatable)',
+  '  --recursive        Also discover nested AGENTS.md/CLAUDE.md/GEMINI.md (max depth 4)',
+  '  --strict           Use tighter token and line-count budgets',
+  '  --cache <path>     Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
+  '  --sarif            Emit SARIF 2.1.0 JSON for GitHub Code Scanning',
+  '  --force            Bypass cache and re-audit all rule files',
+  '  --json             Emit compact JSON output',
+  '  --help             Show this help message',
+].join('\n');
+
+function asciiCompare(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function toPosix(p) {
+  return p.split(path.sep).join('/').replaceAll('\\', '/');
+}
+
+function readValueArg(argv, i, flag) {
+  const next = argv[i + 1];
+  if (next === undefined) throw new Error(`Missing value for ${flag}`);
+  return next;
+}
+
+export function parseArgs(argv = process.argv.slice(2)) {
+  const opts = {
+    root: process.cwd(),
+    files: [],
+    recursive: false,
+    strict: false,
+    cache: undefined,
+    sarif: false,
+    force: false,
+    json: false,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') opts.help = true;
+    else if (arg === '--recursive') opts.recursive = true;
+    else if (arg === '--strict') opts.strict = true;
+    else if (arg === '--sarif') opts.sarif = true;
+    else if (arg === '--force') opts.force = true;
+    else if (arg === '--json') opts.json = true;
+    else if (arg === '--root') { opts.root = path.resolve(readValueArg(argv, i, '--root')); i++; }
+    else if (arg.startsWith('--root=')) opts.root = path.resolve(arg.slice('--root='.length));
+    else if (arg === '--file') { opts.files.push(path.resolve(readValueArg(argv, i, '--file'))); i++; }
+    else if (arg.startsWith('--file=')) opts.files.push(path.resolve(arg.slice('--file='.length)));
+    else if (arg === '--cache') { opts.cache = path.resolve(readValueArg(argv, i, '--cache')); i++; }
+    else if (arg.startsWith('--cache=')) opts.cache = path.resolve(arg.slice('--cache='.length));
+    else throw new Error(`Unknown option: ${arg}`);
+  }
+
+  return {
+    root: opts.root,
+    files: opts.files,
+    recursive: opts.recursive,
+    strict: opts.strict,
+    cachePath: opts.cache ?? path.join(opts.root, '.agents', '.skill-issue-cache.json'),
+    sarif: opts.sarif,
+    force: opts.force,
+    json: opts.json,
+    help: opts.help,
+  };
+}
+
+export function estimateTokens(text) {
+  const s = String(text ?? '');
+  if (!s) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) < 128) ascii++;
+    else nonAscii++;
+  }
+  return Math.ceil(ascii / 4 + nonAscii);
+}
+
+function walkNestedRuleFiles(dir, depth, out) {
+  if (depth > MAX_RECURSIVE_DEPTH) return;
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      walkNestedRuleFiles(path.join(dir, entry.name), depth + 1, out);
+    } else if (entry.isFile() && depth > 0 && NESTED_RULE_NAMES.has(entry.name)) {
+      out.push(path.join(dir, entry.name));
+    }
+  }
+}
+
+export function discoverRuleFiles(root, options = {}) {
+  const absRoot = path.resolve(root);
+  const seen = new Set();
+  const found = [];
+
+  const addIfFile = (fullPath) => {
+    const abs = path.resolve(fullPath);
+    const key = process.platform === 'win32' ? abs.toLowerCase() : abs;
+    if (seen.has(key)) return;
+    try {
+      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+        seen.add(key);
+        found.push(abs);
+      }
+    } catch {
+      // Ignore unreadable path.
+    }
+  };
+
+  for (const rel of ROOT_RULE_FILES) {
+    addIfFile(path.join(absRoot, rel));
+  }
+
+  for (const spec of RULE_DIRS) {
+    const absDir = path.join(absRoot, spec.dir);
+    if (!fs.existsSync(absDir)) continue;
+    try {
+      if (!fs.statSync(absDir).isDirectory()) continue;
+      for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (spec.suffix && entry.name.toLowerCase().endsWith(spec.suffix)) {
+          addIfFile(path.join(absDir, entry.name));
+        } else if (spec.exts && spec.exts.has(path.extname(entry.name).toLowerCase())) {
+          addIfFile(path.join(absDir, entry.name));
+        }
+      }
+    } catch {
+      // Ignore inaccessible rule directory.
+    }
+  }
+
+  if (options.recursive) {
+    const nested = [];
+    walkNestedRuleFiles(absRoot, 0, nested);
+    for (const p of nested) addIfFile(p);
+  }
+
+  found.sort((a, b) => asciiCompare(toPosix(path.relative(absRoot, a)), toPosix(path.relative(absRoot, b))));
+  return found;
+}
+
+function loadPackageJsonInfo(root) {
+  const pjPath = path.join(root, 'package.json');
+  if (!fs.existsSync(pjPath)) return { exists: false, scripts: new Set() };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+    const scripts = parsed && typeof parsed.scripts === 'object' && parsed.scripts
+      ? new Set(Object.keys(parsed.scripts))
+      : new Set();
+    return { exists: true, scripts };
+  } catch {
+    return { exists: false, scripts: new Set() };
+  }
+}
+
+function isIgnorablePathToken(raw) {
+  const s = String(raw ?? '').trim().replace(/^[./\\]+/, '');
+  if (!s) return true;
+  if (/^[a-z]+:\/\//i.test(raw) || /^mailto:/i.test(raw) || raw.startsWith('#')) return true;
+  if (raw.startsWith('/') || raw.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(raw)) return true;
+  if (raw.startsWith('@') || raw.includes('..')) return true;
+  if (/[<>*{}$[\]|]/.test(raw)) return true;
+  if (/^(?:text|application|image|audio|video|font)\//i.test(raw)) return true;
+  if (/^(?:node_modules|\.agents|tmp|\.git)(?:\/|$)/i.test(s)) return true;
+  if (!raw.includes('/') && !raw.includes('\\')) return true;
+  return false;
+}
+
+function refExists(root, baseDir, refPath) {
+  const cleaned = refPath.replace(/#.*$/, '').replace(/\?.*$/, '').trim();
+  if (!cleaned) return true;
+  const fromFile = path.resolve(baseDir, cleaned);
+  if (fs.existsSync(fromFile)) return true;
+  const fromRoot = path.resolve(root, cleaned);
+  return fs.existsSync(fromRoot);
+}
+
+export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exists: false, scripts: new Set() }) {
+  const findings = [];
+  const seen = new Set();
+  const baseDir = path.dirname(path.resolve(root, relPath));
+  const lines = String(content ?? '').split(/\r?\n/);
+  let inFence = false;
+
+  const pushUnique = (rule, lineNo, message, key) => {
+    const dedupe = `${rule}:${lineNo}:${key}`;
+    if (seen.has(dedupe)) return;
+    seen.add(dedupe);
+    findings.push({ rule, severity: 'MEDIUM', file: relPath, line: lineNo, message });
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const lineNo = i + 1;
+    if (/^\s*```/.test(line)) {
+      inFence = !inFence;
+      continue;
+    }
+
+    const isNegated = NEGATION_EXAMPLE_RE.test(line);
+
+    if (inFence) {
+      // Concrete `node <script.(mjs|js|cjs|ts)>` inside code blocks
+      if (!isNegated) {
+        for (const m of line.matchAll(/\bnode\s+([^\s'"`|;&><]+\.(?:mjs|js|cjs|mts|ts))\b/g)) {
+          const target = m[1];
+          if (target.startsWith('-') || /[<>*{}$[\]]/.test(target) || target.includes('..')) continue;
+          if (!refExists(root, baseDir, target)) {
+            pushUnique('DEAD_FILE_REF', lineNo, `Referenced script "${target}" does not exist in workspace.`, target);
+          }
+        }
+      }
+    } else {
+      // Markdown links [label](target)
+      for (const m of line.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
+        const rawTarget = m[1].trim();
+        if (/^[a-z]+:\/\//i.test(rawTarget) || /^mailto:/i.test(rawTarget) || /^file:\/\//i.test(rawTarget) || rawTarget.startsWith('#')) {
+          continue;
+        }
+        const cleaned = rawTarget.replace(/#.*$/, '').replace(/\?.*$/, '');
+        if (!cleaned || /[<>*{}$[\]]/.test(cleaned) || cleaned.includes('..')) continue;
+        if (!refExists(root, baseDir, cleaned)) {
+          pushUnique('DEAD_FILE_REF', lineNo, `Broken Markdown link target "${rawTarget}".`, cleaned);
+        }
+      }
+
+      // Inline code paths `dir/file.ext`
+      if (!isNegated) {
+        for (const m of line.matchAll(/`([^`\r\n]+)`/g)) {
+          const tok = m[1].trim();
+          if (tok.includes(' ') || !/\.[A-Za-z0-9]{1,8}$/.test(tok)) continue;
+          if (isIgnorablePathToken(tok)) continue;
+          if (!refExists(root, baseDir, tok)) {
+            pushUnique('DEAD_FILE_REF', lineNo, `Referenced path "${tok}" does not exist in workspace.`, tok);
+          }
+        }
+      }
+    }
+
+    // Package script references: npm/pnpm/yarn/bun run <script> (or npm/pnpm test)
+    if (pkgJsonInfo.exists && !isNegated) {
+      for (const m of line.matchAll(/\b(?:npm|pnpm|yarn|bun)\s+run\s+([A-Za-z0-9:._-]+)/g)) {
+        const scriptName = m[1];
+        if (!pkgJsonInfo.scripts.has(scriptName)) {
+          pushUnique('DEAD_SCRIPT_REF', lineNo, `Referenced package.json script "${scriptName}" is not defined.`, `run:${scriptName}`);
+        }
+      }
+      if (/\b(?:npm|pnpm)\s+test\b/.test(line) && !pkgJsonInfo.scripts.has('test')) {
+        pushUnique('DEAD_SCRIPT_REF', lineNo, 'Referenced package.json "test" script is not defined.', 'test');
+      }
+    }
+  }
+
+  return findings;
+}
+
+function readCache(cachePath) {
+  if (!cachePath || !fs.existsSync(cachePath)) return { schemaVersion: CACHE_SCHEMA_VERSION };
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return { schemaVersion: CACHE_SCHEMA_VERSION, ...parsed };
+    }
+  } catch {
+    // Ignore corrupt cache safely.
+  }
+  return { schemaVersion: CACHE_SCHEMA_VERSION };
+}
+
+function writeCache(cachePath, obj) {
+  if (!cachePath) return;
+  try {
+    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+    fs.writeFileSync(cachePath, `${JSON.stringify(obj, null, 2)}\n`, 'utf8');
+  } catch {
+    // Ignore read-only cache path.
+  }
+}
+
+function mapsEqual(a, b) {
+  if (!a || !b) return false;
+  const ka = Object.keys(a).sort(asciiCompare);
+  const kb = Object.keys(b).sort(asciiCompare);
+  if (ka.length !== kb.length) return false;
+  for (let i = 0; i < ka.length; i++) {
+    if (ka[i] !== kb[i] || a[ka[i]] !== b[kb[i]]) return false;
+  }
+  return true;
+}
+
+export function runRulesAudit(rawOptions = {}) {
+  const root = rawOptions.root ? path.resolve(rawOptions.root) : process.cwd();
+  const cachePath = rawOptions.cachePath
+    ? path.resolve(rawOptions.cachePath)
+    : path.join(root, '.agents', '.skill-issue-cache.json');
+  const force = Boolean(rawOptions.force);
+  const strict = Boolean(rawOptions.strict);
+  const maxFileTokens = strict ? STRICT_MAX_FILE_TOKENS : DEFAULT_MAX_FILE_TOKENS;
+  const maxTotalTokens = strict ? STRICT_MAX_TOTAL_TOKENS : DEFAULT_MAX_TOTAL_TOKENS;
+  const maxFileLines = strict ? STRICT_MAX_FILE_LINES : DEFAULT_MAX_FILE_LINES;
+  const explicitFiles = Array.isArray(rawOptions.files) && rawOptions.files.length > 0;
+  const targetFiles = explicitFiles
+    ? rawOptions.files.map((p) => path.resolve(p))
+    : discoverRuleFiles(root, { recursive: Boolean(rawOptions.recursive) });
+
+  const currentHashes = {};
+  const missingExplicit = [];
+  for (const fp of targetFiles) {
+    const label = toPosix(path.relative(root, fp) || path.basename(fp));
+    if (!fs.existsSync(fp)) {
+      if (explicitFiles) missingExplicit.push(label);
+      continue;
+    }
+    try {
+      currentHashes[label] = createHash('sha256').update(fs.readFileSync(fp)).digest('hex');
+    } catch {
+      if (explicitFiles) missingExplicit.push(label);
+    }
+  }
+  const pjPath = path.join(root, 'package.json');
+  if (fs.existsSync(pjPath)) {
+    try {
+      currentHashes['__meta:package.json'] = createHash('sha256').update(fs.readFileSync(pjPath)).digest('hex');
+    } catch {
+      // Ignore unreadable package.json.
+    }
+  }
+
+  const cache = readCache(cachePath);
+  const prev = cache.rulesDiet;
+  if (
+    !force &&
+    missingExplicit.length === 0 &&
+    prev &&
+    prev.rulesVersion === RULES_VERSION &&
+    Boolean(prev.strict) === strict &&
+    prev.status === 'clean' &&
+    mapsEqual(prev.files, currentHashes)
+  ) {
+    return {
+      rulesVersion: RULES_VERSION,
+      fileCount: prev.fileCount ?? Object.keys(currentHashes).filter((k) => !k.startsWith('__meta:')).length,
+      scannedCount: 0,
+      changedCount: 0,
+      skipped: true,
+      totalTokens: 0,
+      topFiles: [],
+      findings: [],
+      exitCode: 0,
+    };
+  }
+
+  const pkgJsonInfo = loadPackageJsonInfo(root);
+  const findings = [];
+  const ruleDocs = [];
+  let totalTokens = 0;
+
+  for (const label of missingExplicit) {
+    findings.push({
+      rule: 'RULES_READ_ERROR',
+      severity: 'HIGH',
+      file: label,
+      line: 1,
+      message: `Explicit rule file not found or unreadable: ${label}`,
+    });
+  }
+
+  for (const fp of targetFiles) {
+    if (!fs.existsSync(fp)) continue;
+    const relPath = toPosix(path.relative(root, fp) || path.basename(fp));
+    let content;
+    try {
+      const buf = fs.readFileSync(fp);
+      if (buf.includes(0)) continue;
+      content = buf.toString('utf8');
+    } catch (err) {
+      findings.push({
+        rule: 'RULES_READ_ERROR',
+        severity: 'HIGH',
+        file: relPath,
+        line: 1,
+        message: `Could not read rule file "${relPath}": ${err.message}`,
+      });
+      continue;
+    }
+
+    const tokens = estimateTokens(content);
+    const linesCount = content.split(/\r?\n/).length;
+    totalTokens += tokens;
+    ruleDocs.push({ relPath, content, tokens, lines: linesCount });
+
+    if (tokens > maxFileTokens || linesCount > maxFileLines) {
+      findings.push({
+        rule: 'RULES_FILE_BLOAT',
+        severity: 'MEDIUM',
+        file: relPath,
+        line: 1,
+        message: `Rule file "${relPath}" is large (~${tokens} tokens, ${linesCount} lines; recommended <= ${maxFileTokens} tokens / ${maxFileLines} lines).`,
+      });
+    }
+
+    findings.push(...scanRuleSecurity(content, relPath));
+    findings.push(...checkDeadReferences(content, relPath, root, pkgJsonInfo));
+  }
+
+  findings.push(...detectDirectiveContradictions(ruleDocs));
+  findings.push(...detectDuplicateRuleFiles(ruleDocs));
+
+  if (totalTokens > maxTotalTokens) {
+    findings.push({
+      rule: 'RULES_TOKEN_BLOAT',
+      severity: 'MEDIUM',
+      file: 'workspace',
+      line: 1,
+      message: `Combined always-loaded rule files consume ~${totalTokens} tokens (recommended <= ${maxTotalTokens}).`,
+    });
+  }
+
+  const topFiles = [...ruleDocs]
+    .sort((a, b) => b.tokens - a.tokens || asciiCompare(a.relPath, b.relPath))
+    .slice(0, 5)
+    .map((d) => ({ file: d.relPath, tokens: d.tokens, lines: d.lines }));
+
+  findings.sort((a, b) => (SEVERITY_ORDER[b.severity] ?? 0) - (SEVERITY_ORDER[a.severity] ?? 0) || asciiCompare(a.file, b.file) || (a.line - b.line));
+
+  const hasHigh = findings.some((f) => f.severity === 'CRITICAL' || f.severity === 'HIGH');
+  const hasMedLow = findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW');
+  let exitCode = 0;
+  let status = 'clean';
+  if (hasHigh) { exitCode = 2; status = 'error'; }
+  else if (hasMedLow) { exitCode = 1; status = 'warn'; }
+
+  cache.schemaVersion = CACHE_SCHEMA_VERSION;
+  cache.rulesDiet = {
+    rulesVersion: RULES_VERSION,
+    strict,
+    files: currentHashes,
+    fileCount: ruleDocs.length,
+    status,
+    checkedAt: new Date().toISOString(),
+  };
+  writeCache(cachePath, cache);
+
+  return {
+    rulesVersion: RULES_VERSION,
+    fileCount: ruleDocs.length,
+    scannedCount: ruleDocs.length,
+    changedCount: ruleDocs.length,
+    skipped: false,
+    totalTokens,
+    topFiles,
+    findings,
+    exitCode,
+  };
+}
+
+export function formatReport(report, options = {}) {
+  if (options.sarif) return formatRulesSarif(report);
+  if (options.json) return JSON.stringify(report, null, 2);
+
+  if (report.findings.length === 0) {
+    if (report.skipped) {
+      return `OK: ${report.fileCount} rule files verified (0 changed, 0 scanned).`;
+    }
+    const tokNote = report.totalTokens > 0 ? `, ~${report.totalTokens} rule tokens` : '';
+    return `OK: ${report.fileCount} rule files verified (${report.changedCount} changed, ${report.scannedCount} scanned, 0 issues${tokNote}).`;
+  }
+
+  const counts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
+  for (const f of report.findings) {
+    if (f.severity in counts) counts[f.severity]++;
+  }
+  const summary = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW'].filter((k) => counts[k] > 0).map((k) => `${counts[k]} ${k}`).join(', ');
+  const lines = [`RISK: ${report.findings.length} rule findings (${summary})`];
+  for (const f of report.findings) {
+    lines.push(`- ${f.severity} \`${f.rule}\` (${f.file}:${f.line}): ${f.message}`);
+  }
+  if (report.topFiles && report.topFiles.length > 0 && report.findings.some((f) => f.rule.includes('BLOAT'))) {
+    lines.push('', 'Top rule file token consumers:');
+    for (const tf of report.topFiles) {
+      lines.push(`- \`${tf.file}\`: ~${tf.tokens} tokens (${tf.lines} lines)`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function isDirectRun(metaUrl) {
+  if (!process.argv[1]) return false;
+  const selfPath = path.resolve(fileURLToPath(metaUrl));
+  const entryPath = path.resolve(process.argv[1]);
+  if (process.platform === 'win32') return selfPath.toLowerCase() === entryPath.toLowerCase();
+  return selfPath === entryPath;
+}
+
+if (isDirectRun(import.meta.url)) {
+  try {
+    const opts = parseArgs(process.argv.slice(2));
+    if (opts.help) {
+      console.log(HELP_TEXT);
+      process.exit(0);
+    }
+    const report = runRulesAudit(opts);
+    console.log(formatReport(report, { json: opts.json, sarif: opts.sarif }));
+    process.exit(report.exitCode);
+  } catch (err) {
+    console.error(`ERROR: ${err.message}`);
+    process.exit(2);
+  }
+}
