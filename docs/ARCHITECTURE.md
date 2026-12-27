@@ -53,11 +53,16 @@ Cache file location: `.agents/.skill-issue-cache.json` (configurable via `--cach
     "combinedFrontmatterHash": "sha256..."
   },
   "rtfm": {
-    "rulesVersion": "1.0.0",
+    "rulesVersion": "2.0.0",
     "manifests": {
       "package.json": "sha256...",
       "go.mod": "sha256..."
     }
+  },
+  "mcpDiet": {
+    "rulesVersion": "1.0.0",
+    "configs": { ".mcp.json": "sha256..." },
+    "tools": { "server::tool": "sha256..." }
   }
 }
 ```

@@ -6,7 +6,7 @@ description: Audits locally installed agent skills offline for tampering, suspic
 
 # trust-issues
 
-Offline static auditor and tamper detector for installed agent skills. All inspection logic executes outside context inside `scripts/scan.mjs`, covering `SKILL.md`, supporting Markdown/text files (including `references/`), scripts, lifecycle hooks, bundled MCP configs, and `skills-lock.json` (v1 & v2).
+Offline static auditor and tamper detector for installed agent skills. All inspection logic executes outside context inside `scripts/scan.mjs`, covering `SKILL.md`, supporting Markdown/text files (including `references/`), scripts with in-memory payload decoding, capability escalation diffs, lifecycle hooks, bundled MCP configs, and `skills-lock.json` (v1 & v2).
 
 ## Workflow
 
@@ -15,8 +15,9 @@ Offline static auditor and tamper detector for installed agent skills. All inspe
    - Global user skills (multi-agent dirs): `node <skill-dir>/scripts/scan.mjs --global`
    - Custom directory: `node <skill-dir>/scripts/scan.mjs --skills-dir <path>`
    - Hash-pin a reviewed non-critical skill: `node <skill-dir>/scripts/scan.mjs --ack <skill-name>`
-   - Full rescan: add `--force`
-   - Structured output: add `--json`
+   - Capability scorecard & escalation diffs: add `--diff`
+   - SARIF 2.1.0 output for CI Code Scanning: add `--sarif`
+   - Full rescan / JSON output: add `--force` or `--json`
 2. If stdout starts with `OK:`, stop immediately and report the single-line summary. Do not open clean skills.
 3. If stdout starts with `RISK:`, inspect only the specific `file:line` citations reported for flagged skills.
 4. Summarize findings by severity (`CRITICAL`, `HIGH`, `MEDIUM`, `LOW`) and recommend concrete remediation (remove untrusted artifacts, inspect lockfile mismatches, or tighten tool permissions).

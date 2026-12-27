@@ -17,6 +17,9 @@ Zero-dependency `SKILL.md` frontmatter validator, startup token-tax estimator, a
    - Single skill: `node <skill-dir>/scripts/lint.mjs --path <skill-folder-or-SKILL.md>`
    - Strict negative-boundary warnings: add `--strict`
    - Show top 5 startup token consumers: add `--verbose`
+   - Section-by-section offload plan: add `--plan-diet`
+   - Client ceiling profile: add `--client claude|codex|antigravity|cursor`
+   - Prompt regression suite: `node <skill-dir>/scripts/lint.mjs --eval-suite <tests.json>`
    - Dry-run routing: `node <skill-dir>/scripts/lint.mjs --test-prompt "<sample prompt>"`
    - Bypass cache / JSON output: add `--force` or `--json`
 2. If stdout starts with `OK:`, stop and report the single-line summary.

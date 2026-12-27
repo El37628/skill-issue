@@ -6,13 +6,14 @@ A zero-dependency Agent Skills toolkit for AI coding agents (Antigravity, Codex,
 
 | Skill | Purpose | Script |
 |---|---|---|
-| **`trust-issues`** | Offline skill security auditor (scripts + `SKILL.md` + `references/*.md` + string-folding + install hooks/MCP configs), hash-pinned `--ack` allowlist, multi-agent `--global` & `skills-lock.json` (v1 & v2) tamper detector | `skills/trust-issues/scripts/scan.mjs` |
-| **`token-diet`** | `SKILL.md` YAML frontmatter validator, startup token-tax estimator with top-5 offenders (`--verbose`), Jaccard + shadowing collision detector (multi-agent `--global`, `--strict`) & `--test-prompt` dry-run router | `skills/token-diet/scripts/lint.mjs` |
-| **`rtfm`** | Live dependency & local API-drift detector across Node/TS (`.d.ts` + `@types` + hoisted `node_modules` + path aliases), Go (`go.mod` / optional `go doc`), Python (`.venv` + `.py` imports), Rust (`Cargo.toml` / `Cargo.lock` + `.rs` imports), and installed `SKILL.md` files with export hints | `skills/rtfm/scripts/check.mjs` |
+| **`trust-issues`** | Offline skill security auditor (scripts + `SKILL.md` + `references/*.md` + in-memory payload decoding + variable tracking + install hooks/MCP configs), capability escalation `--diff`, trust grades `A–F`, `--ack` allowlist, `--sarif`, multi-agent `--global` & `skills-lock.json` (v1 & v2) tamper detector | `skills/trust-issues/scripts/scan.mjs` |
+| **`token-diet`** | `SKILL.md` YAML frontmatter validator, startup token-tax estimator with top-5 offenders (`--verbose`), `--client` ceiling profiles, `--plan-diet` offload blueprints, TF-IDF + shadowing collision detector, `--eval-suite` regression runner & `--test-prompt` dry-run router | `skills/token-diet/scripts/lint.mjs` |
+| **`rtfm`** | Live dependency, local signature (`--lookup`) & API-drift detector across Node/TS (`.d.ts`, `@types`, hoisted `node_modules`, path aliases, ESM/CJS & type imports), Go (`go.mod` / `go doc`), Python (`.venv` + `.py` imports), Rust (`Cargo.toml`/`Cargo.lock` + `.rs` imports + registry lookup), monorepo `--workspaces`, and `SKILL.md` drift | `skills/rtfm/scripts/check.mjs` |
+| **`mcp-diet`** | Offline MCP server config & tool-schema auditor detecting tool-description poisoning, invisible Unicode, rug-pull schema diffs, inline shell wrappers, unpinned packages, hardcoded secrets, and schema token bloat | `skills/mcp-diet/scripts/audit.mjs` |
 
 ## Install
 
-Install all three skills or pick an individual standalone skill (each folder has zero external or cross-skill imports):
+Install all four skills or pick an individual standalone skill (each folder has zero external or cross-skill imports):
 
 ```bash
 # Install the full toolkit
@@ -22,6 +23,7 @@ npx skills add El37628/skill-issue
 npx skills add El37628/skill-issue --skill trust-issues
 npx skills add El37628/skill-issue --skill token-diet
 npx skills add El37628/skill-issue --skill rtfm
+npx skills add El37628/skill-issue --skill mcp-diet
 ```
 
 ## Two-Layer Execution Gate
@@ -29,7 +31,7 @@ npx skills add El37628/skill-issue --skill rtfm
 Most agent skills leak startup tokens or fire on unrelated tasks. Every skill in `skill-issue` uses two deterministic gates:
 
 1. **Layer 1 (`SKILL.md` frontmatter):** Strict `Use ONLY when...` and `Do NOT use when...` boundaries keep each skill silent during unrelated coding and minimize overlap.
-2. **Layer 2 (SHA-256 cache):** Scripts hash target files and record results in `.agents/.skill-issue-cache.json` (namespaced per tool under `trustIssues`, `tokenDiet`, and `rtfm`). Unchanged clean targets skip in milliseconds and emit a single `OK:` line into context.
+2. **Layer 2 (SHA-256 cache):** Scripts hash target files and record results in `.agents/.skill-issue-cache.json` (namespaced per tool under `trustIssues`, `tokenDiet`, `rtfm`, and `mcpDiet`). Unchanged clean targets skip in milliseconds and emit a single `OK:` line into context.
 
 ## Sample Output
 

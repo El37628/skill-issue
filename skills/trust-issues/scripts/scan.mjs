@@ -4,8 +4,31 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  decodeObfuscatedPayloads,
+  foldStringExpressions,
+  stripLineComment,
+  trackVariableAssignments,
+} from './deobfuscate.mjs';
+import {
+  computeTrustScore,
+  diffCapabilities,
+  extractCapabilities,
+  formatSarif,
+} from './capabilities.mjs';
 
-export const RULES_VERSION = '1.2.0';
+export {
+  decodeObfuscatedPayloads,
+  foldStringExpressions,
+  stripLineComment,
+  trackVariableAssignments,
+  computeTrustScore,
+  diffCapabilities,
+  extractCapabilities,
+  formatSarif,
+};
+
+export const RULES_VERSION = '2.0.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const ALLOWLIST_SCHEMA_VERSION = 1;
@@ -27,9 +50,6 @@ const SCRIPT_EXTENSIONS = new Set([
 ]);
 
 const TEXT_DOC_EXTENSIONS = new Set(['.md', '.mdx', '.txt', '.rst']);
-
-const JS_TS_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.jsx', '.tsx']);
-const HASH_COMMENT_EXTS = new Set(['.sh', '.bash', '.zsh', '.py', '.rb', '.ps1', '.psm1']);
 
 const BENIGN_DOTFILES = new Set(['.gitignore', '.gitkeep', '.editorconfig', '.gitattributes']);
 
@@ -60,6 +80,8 @@ const HELP_TEXT = [
   '  --cache <path>       Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
   '  --lockfile <path>    Lockfile path (default: <root>/skills-lock.json)',
   '  --force              Bypass cache and allowlist (or allow acknowledging CRITICAL skills)',
+  '  --diff               Show capability profiles and escalation diffs on updated skills',
+  '  --sarif              Emit SARIF 2.1.0 JSON for GitHub Code Scanning',
   '  --json               Emit compact JSON output',
   '  --help               Show this help message',
 ].join('\n');
@@ -92,6 +114,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     cache: undefined,
     lockfile: undefined,
     force: false,
+    diff: false,
+    sarif: false,
     json: false,
     help: false,
   };
@@ -102,6 +126,10 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.help = true;
     } else if (arg === '--force') {
       opts.force = true;
+    } else if (arg === '--diff') {
+      opts.diff = true;
+    } else if (arg === '--sarif') {
+      opts.sarif = true;
     } else if (arg === '--json') {
       opts.json = true;
     } else if (arg === '--global' || arg === '-g') {
@@ -163,6 +191,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     cachePath,
     lockfilePath,
     force: opts.force,
+    diff: opts.diff,
+    sarif: opts.sarif,
     json: opts.json,
     help: opts.help,
   };
@@ -657,60 +687,6 @@ export function checkStructure(skillDir, walked = null) {
   return findings;
 }
 
-export function stripLineComment(line, ext = '.mjs') {
-  const lowerExt = String(ext ?? '').toLowerCase();
-  const isJs = JS_TS_EXTS.has(lowerExt);
-  const isHash = HASH_COMMENT_EXTS.has(lowerExt);
-  if (!isJs && !isHash) return line;
-  if (isHash && line.startsWith('#!')) return line;
-
-  let quote = null;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (quote) {
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '\'' || ch === '"' || (isJs && ch === '`')) {
-      quote = ch;
-      continue;
-    }
-    if (isJs && ch === '/' && line[i + 1] === '/') {
-      // Avoid stripping regex literals heuristically when preceded by /
-      return line.slice(0, i);
-    }
-    if (isHash && ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
-      return line.slice(0, i);
-    }
-  }
-  return line;
-}
-
-export function foldStringExpressions(line) {
-  let out = String(line ?? '');
-  const concatRe = /(['"])((?:\\.|(?!\1).)*)\1\s*\+\s*(['"])((?:\\.|(?!\3).)*)\3/g;
-  const arrayJoinRe = /\[\s*((?:['"][^'"]*['"]\s*,\s*)+['"][^'"]*['"])\s*\]\s*\.\s*join\s*\(\s*(['"])\2\s*\)/g;
-  for (let pass = 0; pass < 3; pass++) {
-    const before = out;
-    out = out.replace(arrayJoinRe, (_m, inner) => {
-      const parts = [];
-      const itemRe = /(['"])((?:\\.|(?!\1).)*)\1/g;
-      let im;
-      while ((im = itemRe.exec(inner)) !== null) {
-        parts.push(im[2]);
-      }
-      return `'${parts.join('')}'`;
-    });
-    out = out.replace(concatRe, (_m, q1, a, _q2, b) => `${q1}${a}${b}${q1}`);
-    if (out === before) break;
-  }
-  return out;
-}
-
 // Assemble detection patterns via reversal so this script never matches its own source or folded form.
 function buildScriptPatterns() {
   const curlTok = rev('lruc');
@@ -831,6 +807,7 @@ export function scanScriptContent(content, filePath = 'script') {
   const findings = [];
   const ext = path.posix.extname(String(filePath ?? '')).toLowerCase() || '.mjs';
   const lines = String(content).split(/\r?\n/);
+  const trackedLines = trackVariableAssignments(lines, ext);
 
   for (let idx = 0; idx < lines.length; idx++) {
     const rawLine = lines[idx];
@@ -839,7 +816,8 @@ export function scanScriptContent(content, filePath = 'script') {
     if (!stripped.trim()) continue;
 
     const folded = foldStringExpressions(stripped);
-    const variants = folded !== stripped ? [stripped, folded] : [stripped];
+    const tracked = trackedLines[idx] ?? folded;
+    const variantSet = new Set([stripped, folded, tracked]);
     const seenOnLine = new Map();
 
     const addFinding = (rule, severity, message) => {
@@ -856,7 +834,7 @@ export function scanScriptContent(content, filePath = 'script') {
       findings.push(entry);
     };
 
-    for (const line of variants) {
+    for (const line of variantSet) {
       if (SCRIPT_PATTERNS.downloadExecRe.test(line) || SCRIPT_PATTERNS.psDownloadExecRe.test(line)) {
         addFinding('REMOTE_DOWNLOAD_EXEC', 'CRITICAL', 'Remote download piped to execution detected.');
       }
@@ -937,6 +915,31 @@ export function scanScriptContent(content, filePath = 'script') {
         } else {
           addFinding('EXTERNAL_NETWORK_ENDPOINT', 'MEDIUM', `Hardcoded external URL detected (${url.slice(0, 64)}).`);
         }
+      }
+    }
+
+    // In-memory payload decoding (never executed)
+    for (const payload of decodeObfuscatedPayloads(folded)) {
+      const dec = payload.decoded;
+      const isCrit = (
+        SCRIPT_PATTERNS.downloadExecRe.test(dec) ||
+        SCRIPT_PATTERNS.psDownloadExecRe.test(dec) ||
+        SCRIPT_PATTERNS.sensitiveCriticalRe.test(dec)
+      );
+      const isHigh = (
+        isCrit ||
+        SCRIPT_PATTERNS.dynamicEvalRe.test(dec) ||
+        SCRIPT_PATTERNS.sensitiveHighRe.test(dec) ||
+        SCRIPT_PATTERNS.webhookRe.test(dec) ||
+        SCRIPT_PATTERNS.rawIpUrlRe.test(dec) ||
+        MD_PATTERNS.promptInjectionRe.test(dec)
+      );
+      if (isHigh) {
+        addFinding(
+          'DECODED_PAYLOAD_RISK',
+          isCrit ? 'CRITICAL' : 'HIGH',
+          `Decoded ${payload.encoding} payload contains suspicious content (${dec.replace(/\s+/g, ' ').trim().slice(0, 72)}).`
+        );
       }
     }
   }
@@ -1323,6 +1326,9 @@ export function scanSkill(skillDir, options = {}) {
   findings.push(...checkStructure(skillDir, walked));
   findings.push(...checkConfigBundles(walked));
 
+  const scriptContents = [];
+  let allowedTools = [];
+
   for (const file of walked.files) {
     if (file.inNodeModules) continue;
     const ext = path.posix.extname(file.name).toLowerCase();
@@ -1331,7 +1337,11 @@ export function scanSkill(skillDir, options = {}) {
       try {
         const buf = fs.readFileSync(file.fullPath);
         if (!buf.includes(0)) {
-          findings.push(...scanSkillMarkdown(buf.toString('utf8'), file.relPath, { isSkillMd }));
+          const text = buf.toString('utf8');
+          if (isSkillMd) {
+            allowedTools = extractAllowedTools(text).tools;
+          }
+          findings.push(...scanSkillMarkdown(text, file.relPath, { isSkillMd }));
         }
       } catch (err) {
         findings.push({
@@ -1346,7 +1356,9 @@ export function scanSkill(skillDir, options = {}) {
       try {
         const buf = fs.readFileSync(file.fullPath);
         if (!buf.includes(0)) {
-          findings.push(...scanScriptContent(buf.toString('utf8'), file.relPath));
+          const text = buf.toString('utf8');
+          scriptContents.push(text);
+          findings.push(...scanScriptContent(text, file.relPath));
         }
       } catch (err) {
         findings.push({
@@ -1383,6 +1395,8 @@ export function scanSkill(skillDir, options = {}) {
 
   const severity = highestSeverity(findings);
   const status = findings.length === 0 ? 'clean' : 'risk';
+  const capabilities = extractCapabilities(findings, scriptContents, allowedTools);
+  const trustScore = computeTrustScore(findings);
   return {
     name: skillName,
     dir: skillDir,
@@ -1390,6 +1404,8 @@ export function scanSkill(skillDir, options = {}) {
     status,
     severity,
     counts: countBySeverity(findings),
+    capabilities,
+    trustScore,
     findings,
   };
 }
@@ -1465,6 +1481,7 @@ export function runScan(rawOptions = {}) {
       ? path.join(os.homedir(), '.agents', '.skill-lock.json')
       : path.join(root, 'skills-lock.json'));
   const force = Boolean(rawOptions.force);
+  const diff = Boolean(rawOptions.diff);
   const ackNames = Array.isArray(rawOptions.ack) ? rawOptions.ack : [];
 
   const diagnostics = [];
@@ -1538,6 +1555,7 @@ export function runScan(rawOptions = {}) {
 
   const nextSkillsCache = {};
   const flagged = [];
+  const scorecards = [];
   let scannedCount = 0;
   let changedCount = 0;
   let skippedCount = 0;
@@ -1568,7 +1586,15 @@ export function runScan(rawOptions = {}) {
     if (isAcked) {
       ackedCount++;
       skippedCount++;
-      nextSkillsCache[cacheKey] = { hash, status: 'acked', scannedAt: now };
+      nextSkillsCache[cacheKey] = {
+        hash,
+        status: 'acked',
+        capabilities: prev?.capabilities ?? null,
+        scannedAt: now,
+      };
+      if (diff) {
+        scorecards.push({ name: skill.name, grade: 'A', score: 100, capabilities: prev?.capabilities ?? null, escalations: [] });
+      }
       continue;
     }
 
@@ -1583,6 +1609,9 @@ export function runScan(rawOptions = {}) {
     if (canSkip) {
       skippedCount++;
       nextSkillsCache[cacheKey] = prev;
+      if (diff) {
+        scorecards.push({ name: skill.name, grade: 'A', score: 100, capabilities: prev.capabilities ?? null, escalations: [] });
+      }
       continue;
     }
 
@@ -1597,17 +1626,49 @@ export function runScan(rawOptions = {}) {
     scannedCount++;
 
     const result = scanSkill(skill.dir, { name: skill.name, hash, lockEntry, lockVersion: lock.version });
+    let escalations = [];
+    if (prev && prev.hash !== hash && prev.capabilities) {
+      escalations = diffCapabilities(prev.capabilities, result.capabilities);
+      for (const esc of escalations) {
+        const desc = esc.added.join(', ');
+        result.findings.push({
+          rule: 'CAPABILITY_ESCALATION',
+          severity: 'HIGH',
+          file: 'SKILL.md',
+          line: 1,
+          message: `Skill gained new "${esc.capability}" capability after update (${desc}).`,
+        });
+      }
+      if (escalations.length > 0) {
+        result.counts = countBySeverity(result.findings);
+        result.severity = highestSeverity(result.findings);
+        result.status = 'risk';
+        result.trustScore = computeTrustScore(result.findings);
+      }
+    }
+
     nextSkillsCache[cacheKey] = {
       hash,
       status: result.status,
+      capabilities: result.capabilities,
       scannedAt: now,
     };
+    scorecards.push({
+      name: result.name,
+      grade: result.trustScore.grade,
+      score: result.trustScore.score,
+      capabilities: result.capabilities,
+      escalations,
+    });
 
     if (result.findings.length > 0) {
       flagged.push({
         name: result.name,
         status: stateLabel,
         severity: result.severity,
+        trustScore: result.trustScore,
+        capabilities: result.capabilities,
+        escalations,
         counts: result.counts,
         findings: result.findings,
       });
@@ -1639,6 +1700,8 @@ export function runScan(rawOptions = {}) {
     changedCount,
     skippedCount,
     ackedCount,
+    diff,
+    scorecards,
     flagged,
     diagnostics,
     counts: totalCounts,
@@ -1647,6 +1710,9 @@ export function runScan(rawOptions = {}) {
 }
 
 export function formatReport(report, options = {}) {
+  if (options.sarif) {
+    return formatSarif(report);
+  }
   if (options.json) {
     return JSON.stringify(report, null, 2);
   }
@@ -1654,10 +1720,18 @@ export function formatReport(report, options = {}) {
   const lines = [];
   if (report.flagged.length === 0 && report.diagnostics.length === 0) {
     const ackNote = report.ackedCount > 0 ? `, ${report.ackedCount} acked` : '';
-    if (report.scannedCount === 0) {
-      return `OK: ${report.totalSkills} skills verified (0 changed, 0 scanned${ackNote}).`;
+    const okLine = report.scannedCount === 0
+      ? `OK: ${report.totalSkills} skills verified (0 changed, 0 scanned${ackNote}).`
+      : `OK: ${report.totalSkills} skills verified (${report.changedCount} changed, ${report.scannedCount} scanned${ackNote}, 0 issues).`;
+    if (report.diff && report.scorecards && report.scorecards.length > 0) {
+      lines.push(okLine);
+      for (const sc of report.scorecards) {
+        const caps = sc.capabilities ? `net:[${sc.capabilities.network.join(',')}] shell:[${sc.capabilities.shell.join(',')}] fsWrite:${sc.capabilities.fsWrite}` : 'cached';
+        lines.push(`- ${sc.name}: Grade ${sc.grade} (${sc.score}/100) — ${caps}`);
+      }
+      return lines.join('\n');
     }
-    return `OK: ${report.totalSkills} skills verified (${report.changedCount} changed, ${report.scannedCount} scanned${ackNote}, 0 issues).`;
+    return okLine;
   }
 
   const parts = [];
@@ -1674,8 +1748,9 @@ export function formatReport(report, options = {}) {
   }
 
   for (const skill of report.flagged) {
+    const gradeTag = skill.trustScore ? ` / Grade ${skill.trustScore.grade} (${skill.trustScore.score})` : '';
     lines.push('');
-    lines.push(`### ${skill.name} [${skill.status} / ${skill.severity}]`);
+    lines.push(`### ${skill.name} [${skill.status} / ${skill.severity}${gradeTag}]`);
     for (const f of skill.findings) {
       lines.push(`- ${f.severity} \`${f.rule}\` (${f.file}:${f.line}): ${f.message}`);
     }
@@ -1702,7 +1777,7 @@ if (isDirectRun(import.meta.url)) {
       process.exit(0);
     }
     const report = runScan(opts);
-    console.log(formatReport(report, { json: opts.json }));
+    console.log(formatReport(report, { json: opts.json, sarif: opts.sarif }));
     process.exit(report.exitCode);
   } catch (err) {
     console.error(`ERROR: ${err.message}`);

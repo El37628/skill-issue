@@ -25,16 +25,33 @@ jobs:
           node-version: ${{ matrix.node }}
       - name: Run unit and fixture tests
         run: node --test
-      - name: Dogfood trust-issues (fresh + cached)
+      - name: Dogfood trust-issues --diff (fresh + cached)
         shell: bash
         run: |
-          node skills/trust-issues/scripts/scan.mjs --skills-dir skills --force
-          node skills/trust-issues/scripts/scan.mjs --skills-dir skills
+          node skills/trust-issues/scripts/scan.mjs --skills-dir skills --diff --force
+          node skills/trust-issues/scripts/scan.mjs --skills-dir skills --diff
       - name: Dogfood token-diet --strict (fresh + cached)
         shell: bash
         run: |
           node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict --force
           node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict
+      - name: Run 4-skill trigger eval suite
+        shell: bash
+        run: |
+          EVAL_PATH="$(node -e "
+            const fs = require('node:fs');
+            const os = require('node:os');
+            const path = require('node:path');
+            const p = path.join(os.tmpdir(), 'skill-issue-eval.json');
+            fs.writeFileSync(p, JSON.stringify([
+              { prompt: 'security audit installed skills and check lockfile hash tampering', expect: 'trust-issues' },
+              { prompt: 'lint SKILL.md YAML frontmatter and shrink startup token budget', expect: 'token-diet' },
+              { prompt: 'check package.json dependency drift and missing TypeScript exports', expect: 'rtfm' },
+              { prompt: 'audit MCP server config and tool schema poisoning', expect: 'mcp-diet' }
+            ]));
+            process.stdout.write(p);
+          ")"
+          node skills/token-diet/scripts/lint.mjs --skills-dir skills --eval-suite "$EVAL_PATH" --force
       - name: Verify zero node_modules in repository
         run: |
           node -e "

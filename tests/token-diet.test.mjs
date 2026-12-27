@@ -11,6 +11,8 @@ import {
   tokenizeForTrigger,
   computePairwiseCollisions,
   scorePromptAgainstSkills,
+  planSkillDiet,
+  runEvalSuite,
   runLint,
   formatReport,
 } from '../skills/token-diet/scripts/lint.mjs';
@@ -158,7 +160,7 @@ describe('token-diet', () => {
       force: true,
     });
     assert.equal(report.errors.length, 0);
-    assert.ok(report.promptResults.length === 3);
+    assert.ok(report.promptResults.length === 4);
     assert.equal(report.promptResults[0].name, 'trust-issues');
     assert.equal(report.promptResults[0].verdict, 'LIKELY_TRIGGER');
 
@@ -300,5 +302,79 @@ describe('token-diet', () => {
     const dupReport = runLint({ root: makeTempDir(), global: true, globalDirs: [dirA, dirB, dirA] });
     assert.ok(dupReport.warnings.some((w) => w.rule === 'DUPLICATE_SKILL_NAME'));
     assert.equal(dupReport.totalSkills, 2);
+  });
+
+  it('generates --plan-diet blueprints, runs --eval-suite regressions, enforces --client ceilings, and uses TF-IDF', () => {
+    // 1. --plan-diet blueprint on a multi-section bloated skill
+    const dietRoot = makeTempDir();
+    const dietSkill = path.join(dietRoot, '.agents', 'skills', 'huge-guide');
+    fs.mkdirSync(dietSkill, { recursive: true });
+    const bigSection = (title, n) => `## ${title}\n${Array.from({ length: n }, (_, i) => `- Detail ${i}: verbose documentation row for ${title}.`).join('\n')}\n`;
+    fs.writeFileSync(
+      path.join(dietSkill, 'SKILL.md'),
+      [
+        '---',
+        'name: huge-guide',
+        'description: Explains giant workflows. Use ONLY when consulting huge guides. Do NOT use when auditing security.',
+        '---',
+        '',
+        '# Huge Guide',
+        '## Workflow',
+        '1. Read the summary.',
+        bigSection('API Reference', 260),
+        bigSection('Examples', 260),
+      ].join('\n'),
+      'utf8'
+    );
+    const dietReport = runLint({ root: dietRoot, planDiet: true, force: true });
+    assert.equal(dietReport.dietPlans.length, 1);
+    assert.ok(dietReport.dietPlans[0].moves.length >= 1);
+    assert.ok(dietReport.dietPlans[0].percentSaved > 50);
+    assert.match(formatReport(dietReport), /references\/api-reference\.md/);
+    assert.ok(planSkillDiet({ body: '# Hi\n', bodyStartLine: 1 }, 'SKILL.md', estimateTokens).moves.length === 0);
+
+    // 2. --eval-suite pass & fail
+    const suiteFile = path.join(dietRoot, 'eval.json');
+    fs.writeFileSync(suiteFile, JSON.stringify([
+      { prompt: 'security audit my installed skills and lockfile hash', expect: 'trust-issues', forbid: ['token-diet'] },
+      { prompt: 'lint SKILL.md YAML frontmatter token budget', expect: 'token-diet' },
+      { prompt: 'check package.json dependency drift TypeScript exports', expect: 'rtfm' },
+    ]), 'utf8');
+    const passSuite = runLint({ root: makeTempDir(), skillsDir: path.join(REPO_ROOT, 'skills'), evalSuite: suiteFile, force: true });
+    assert.equal(passSuite.exitCode, 0, formatReport(passSuite));
+    assert.equal(passSuite.evalResults.passed, 3);
+
+    const failSuiteFile = path.join(dietRoot, 'eval-fail.json');
+    fs.writeFileSync(failSuiteFile, JSON.stringify([
+      { prompt: 'security audit my installed skills', expect: 'rtfm' },
+    ]), 'utf8');
+    const failSuite = runLint({ root: makeTempDir(), skillsDir: path.join(REPO_ROOT, 'skills'), evalSuite: failSuiteFile, force: true });
+    assert.equal(failSuite.exitCode, 2);
+    assert.equal(failSuite.evalResults.failed, 1);
+
+    // 3. --client cursor tighter 12,000-char ceiling
+    const clientRoot = makeTempDir();
+    const csDir = path.join(clientRoot, '.agents', 'skills');
+    for (let i = 1; i <= 20; i++) {
+      const d = path.join(csDir, `cursor-skill-${i}`);
+      fs.mkdirSync(d, { recursive: true });
+      const uniq = `cscope${i}a cscope${i}b cscope${i}c cscope${i}d `.repeat(18);
+      fs.writeFileSync(path.join(d, 'SKILL.md'), `---\nname: cursor-skill-${i}\ndescription: "C${i} ${uniq} Use ONLY when c${i}. Do NOT use otherwise."\n---\n# C${i}\n`, 'utf8');
+    }
+    const cursorRep = runLint({ root: clientRoot, client: 'cursor', force: true });
+    assert.equal(cursorRep.tokenTax.client, 'cursor');
+    assert.equal(cursorRep.tokenTax.ceilingChars, 12000);
+    assert.ok(cursorRep.tokenTax.truncatedSkills.length > 0);
+
+    // 4. TF-IDF down-weights shared ecosystem keyword across 6 distinct skills
+    const ecoSkills = [
+      { name: 'rust-async', description: 'Rust ecosystem async tokio futures channels streams runtime patterns.' },
+      { name: 'rust-cli', description: 'Rust ecosystem clap terminal argument subcommand parser tui colors.' },
+      { name: 'rust-web', description: 'Rust ecosystem axum tower hyper middleware router websocket handlers.' },
+      { name: 'rust-embed', description: 'Rust ecosystem microcontroller cortex gpio spi uart firmware baremetal.' },
+      { name: 'rust-crypto', description: 'Rust ecosystem encryption hashing cipher signing tls certificates.' },
+      { name: 'rust-sql', description: 'Rust ecosystem postgres sqlite migration query pool transactions.' },
+    ];
+    assert.equal(computePairwiseCollisions(ecoSkills).length, 0);
   });
 });

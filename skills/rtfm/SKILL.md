@@ -13,12 +13,14 @@ Live dependency and local API-drift checker. Run `scripts/check.mjs` first to ob
 1. Run the inspector:
    - Workspace manifests: `node <skill-dir>/scripts/check.mjs`
    - Check specific source files (`.js`/`.ts`/`.py`/`.rs`): `node <skill-dir>/scripts/check.mjs --file <path>`
+   - Look up live symbol signature & related types: `node <skill-dir>/scripts/check.mjs --lookup <pkg> [symbol]`
+   - Discover monorepo workspaces (npm, pnpm, Cargo): add `--workspaces`
    - Check installed guides against workspace versions: `node <skill-dir>/scripts/check.mjs --check-skills`
    - Skip read-only `go doc` calls: add `--no-go-doc`
    - Force refresh / JSON output: add `--force` or `--json`
 2. If stdout starts with `OK: ... (0 changed, 0 scanned)`, stop and proceed using the cached baseline.
 3. Otherwise, treat the **Installed Reality Sheet** (exact installed versions, exported subpaths, and `.d.ts` / venv symbols) as the source of truth rather than memory.
-4. Fix every reported `UNINSTALLED_IMPORT`, `UNINSTALLED_DEPENDENCY`, `VERSION_MISMATCH`, `MISSING_SUBPATH_EXPORT`, `MISSING_EXPORT`, `SKILL_VERSION_DRIFT`, `SKILL_API_DRIFT`, or `DEPRECATED_PATTERN` citation against the installed version.
+4. Fix every reported `UNINSTALLED_IMPORT`, `UNINSTALLED_DEPENDENCY`, `VERSION_MISMATCH`, `CJS_REQUIRE_ESM`, `TYPE_IMPORT_IN_JS`, `MISSING_SUBPATH_EXPORT`, `MISSING_EXPORT`, `SKILL_VERSION_DRIFT`, `SKILL_API_DRIFT`, or `DEPRECATED_PATTERN` citation against the installed version.
 
 ## Rules
 

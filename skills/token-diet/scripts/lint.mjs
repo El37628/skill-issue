@@ -4,8 +4,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  CLIENT_PROFILES,
+  computeTfIdfCollisions,
+  planSkillDiet,
+  runEvalSuite,
+} from './analyzer.mjs';
 
-export const RULES_VERSION = '1.2.0';
+export { CLIENT_PROFILES, planSkillDiet, runEvalSuite };
+
+export const RULES_VERSION = '2.0.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -49,6 +57,9 @@ const HELP_TEXT = [
   '  --verbose                Always show top 5 startup metadata consumers',
   '  --path <file-or-dir>     Lint a single SKILL.md file or skill directory',
   '  --test-prompt <prompt>   Dry-run trigger scoring against installed skills',
+  '  --eval-suite <path>      Run prompt regression JSON suite against installed skills',
+  '  --plan-diet              Generate section-by-section references/ split plans for bloated skills',
+  '  --client <name>          Client ceiling profile: claude | codex | antigravity | cursor',
   '  --cache <path>           Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
   '  --force                  Bypass cache and re-lint all skills',
   '  --json                   Emit compact JSON output',
@@ -76,6 +87,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
     global: false,
     strict: false,
     verbose: false,
+    planDiet: false,
+    evalSuite: undefined,
+    client: 'claude',
     targetPath: undefined,
     testPrompt: undefined,
     cache: undefined,
@@ -98,6 +112,18 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.strict = true;
     } else if (arg === '--verbose' || arg === '-v') {
       opts.verbose = true;
+    } else if (arg === '--plan-diet') {
+      opts.planDiet = true;
+    } else if (arg === '--eval-suite') {
+      opts.evalSuite = path.resolve(readValueArg(argv, i, '--eval-suite'));
+      i++;
+    } else if (arg.startsWith('--eval-suite=')) {
+      opts.evalSuite = path.resolve(arg.slice('--eval-suite='.length));
+    } else if (arg === '--client') {
+      opts.client = readValueArg(argv, i, '--client').toLowerCase();
+      i++;
+    } else if (arg.startsWith('--client=')) {
+      opts.client = arg.slice('--client='.length).toLowerCase();
     } else if (arg === '--root') {
       opts.root = path.resolve(readValueArg(argv, i, '--root'));
       i++;
@@ -141,6 +167,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
     global: opts.global,
     strict: opts.strict,
     verbose: opts.verbose,
+    planDiet: opts.planDiet,
+    evalSuite: opts.evalSuite,
+    client: opts.client,
     targetPath: opts.targetPath,
     testPrompt: opts.testPrompt,
     cachePath,
@@ -748,46 +777,15 @@ export function validateSkillSpec(skill, options = {}) {
 }
 
 export function computePairwiseCollisions(skills, threshold = COLLISION_THRESHOLD) {
-  const valid = skills.filter((s) => s.description && s.description.trim().length > 0);
-  const tokenized = valid.map((s) => {
-    const clauses = s.clauses ?? splitDescriptionClauses(s.description);
-    const positiveText = clauses.positive || s.description;
-    return {
-      name: s.name,
-      tokens: tokenizeForTrigger(positiveText),
-    };
-  });
-
-  const collisions = [];
-  for (let i = 0; i < tokenized.length; i++) {
-    for (let j = i + 1; j < tokenized.length; j++) {
-      const a = tokenized[i];
-      const b = tokenized[j];
-      const unigramSim = jaccardSimilarity(a.tokens.unigramSet, b.tokens.unigramSet);
-      const bigramSim = jaccardSimilarity(a.tokens.bigramSet, b.tokens.bigramSet);
-      const combinedSim = jaccardSimilarity(a.tokens.allSet, b.tokens.allSet);
-      const jaccardScore = Math.max(combinedSim.score, (unigramSim.score * 0.7) + (bigramSim.score * 0.3));
-      const minUnigrams = Math.min(a.tokens.unigramSet.size, b.tokens.unigramSet.size);
-      const containment = minUnigrams > 0 ? unigramSim.shared.length / minUnigrams : 0;
-
-      const isJaccard = jaccardScore >= threshold;
-      const isShadow = !isJaccard && minUnigrams >= SHADOW_MIN_TERMS && unigramSim.shared.length >= SHADOW_MIN_TERMS && containment >= SHADOW_CONTAINMENT_THRESHOLD;
-
-      if (isJaccard || isShadow) {
-        collisions.push({
-          skillA: a.name,
-          skillB: b.name,
-          kind: isJaccard ? 'jaccard' : 'shadowing',
-          similarity: Number(jaccardScore.toFixed(3)),
-          containment: Number(containment.toFixed(3)),
-          sharedTerms: isJaccard ? combinedSim.shared : unigramSim.shared,
-        });
-      }
+  return computeTfIdfCollisions(
+    skills,
+    { splitDescriptionClauses, tokenizeForTrigger },
+    {
+      threshold,
+      shadowThreshold: SHADOW_CONTAINMENT_THRESHOLD,
+      shadowMinTerms: SHADOW_MIN_TERMS,
     }
-  }
-
-  collisions.sort((a, b) => b.similarity - a.similarity || b.containment - a.containment || asciiCompare(a.skillA, b.skillA));
-  return collisions;
+  );
 }
 
 export function scorePromptAgainstSkills(prompt, skills) {
@@ -985,6 +983,12 @@ export function runLint(rawOptions = {}) {
   const force = Boolean(rawOptions.force);
   const strict = Boolean(rawOptions.strict);
   const verbose = Boolean(rawOptions.verbose);
+  const planDiet = Boolean(rawOptions.planDiet);
+  const evalSuitePath = rawOptions.evalSuite ? path.resolve(rawOptions.evalSuite) : undefined;
+  const profile = CLIENT_PROFILES[rawOptions.client] ?? CLIENT_PROFILES.claude;
+  const warnChars = profile.warnChars;
+  const ceilingChars = profile.ceilingChars;
+  const warnTokens = profile.warnTokens;
   const testPrompt = rawOptions.testPrompt;
   const targetPath = rawOptions.targetPath ? path.resolve(rawOptions.targetPath) : undefined;
   const requireNegativeBoundary = strict || Boolean(targetPath);
@@ -1086,7 +1090,7 @@ export function runLint(rawOptions = {}) {
   }
 
   const combinedHash = computeCombinedSkillsHash(parsedEntries);
-  const canUseCache = !targetPath && !testPrompt && !verbose;
+  const canUseCache = !targetPath && !testPrompt && !verbose && !planDiet && !evalSuitePath && profile.name === 'claude';
   const cache = canUseCache ? readCache(cachePath) : null;
   const prev = cache && cache.tokenDiet ? cache.tokenDiet : null;
 
@@ -1157,15 +1161,24 @@ export function runLint(rawOptions = {}) {
   const topOffenders = [...skillStats]
     .sort((a, b) => b.metadataTokens - a.metadataTokens || b.metadataChars - a.metadataChars || asciiCompare(a.name, b.name))
     .slice(0, 5);
-  const ceilingPercent = Math.round((totalMetadataChars / CLIENT_STARTUP_CEILING_CHARS) * 100);
+  const ceilingPercent = Math.round((totalMetadataChars / ceilingChars) * 100);
 
-  if (totalMetadataChars >= MAX_STARTUP_CHARS || totalMetadataTokens >= MAX_STARTUP_TOKENS) {
+  let runningChars = 0;
+  const truncatedSkills = [];
+  for (const s of validated) {
+    runningChars += s.metadataChars;
+    if (runningChars > ceilingChars) {
+      truncatedSkills.push(s.name);
+    }
+  }
+
+  if (totalMetadataChars >= warnChars || totalMetadataTokens >= warnTokens) {
     warnings.push({
       level: 'WARN',
       rule: 'STARTUP_TOKEN_BUDGET',
       file: skillsDir,
       line: 1,
-      message: `Combined startup metadata is ${totalMetadataChars} chars (~${totalMetadataTokens} tokens, ${ceilingPercent}% of ${CLIENT_STARTUP_CEILING_CHARS}-char ceiling), approaching truncation threshold (${MAX_STARTUP_CHARS} chars / ${MAX_STARTUP_TOKENS} tokens).`,
+      message: `[${profile.name}] Combined startup metadata is ${totalMetadataChars} chars (~${totalMetadataTokens} tokens, ${ceilingPercent}% of ${ceilingChars}-char ceiling), approaching truncation threshold (${warnChars} chars / ${warnTokens} tokens).`,
     });
   }
 
@@ -1173,7 +1186,7 @@ export function runLint(rawOptions = {}) {
   for (const col of collisions) {
     const label = col.kind === 'shadowing'
       ? `Shadowing overlap (containment ${col.containment}, jaccard ${col.similarity})`
-      : `High trigger overlap (${col.similarity})`;
+      : (col.kind === 'tfidf' ? `High TF-IDF trigger overlap (${col.similarity})` : `High trigger overlap (${col.similarity})`);
     warnings.push({
       level: 'WARN',
       rule: 'TRIGGER_COLLISION',
@@ -1183,11 +1196,41 @@ export function runLint(rawOptions = {}) {
     });
   }
 
+  const dietPlans = [];
+  if (planDiet) {
+    for (let idx = 0; idx < parsedEntries.length; idx++) {
+      const s = validated[idx];
+      if (targetPath || s.bodyLines > MAX_BODY_LINES || s.bodyTokens > MAX_BODY_TOKENS) {
+        dietPlans.push(planSkillDiet(parsedEntries[idx].parsed, s.relPath, estimateTokens, {
+          maxLines: MAX_BODY_LINES,
+          maxTokens: MAX_BODY_TOKENS,
+        }));
+      }
+    }
+  }
+
+  let evalResults = null;
+  if (evalSuitePath) {
+    try {
+      const rawSuite = JSON.parse(fs.readFileSync(evalSuitePath, 'utf8'));
+      const cases = Array.isArray(rawSuite) ? rawSuite : (rawSuite && Array.isArray(rawSuite.cases) ? rawSuite.cases : []);
+      evalResults = runEvalSuite(cases, validated, scorePromptAgainstSkills);
+    } catch (err) {
+      errors.push({
+        level: 'ERROR',
+        rule: 'EVAL_SUITE_ERROR',
+        file: evalSuitePath,
+        line: 1,
+        message: `Failed to load eval suite: ${err.message}`,
+      });
+    }
+  }
+
   const promptResults = testPrompt ? scorePromptAgainstSkills(testPrompt, validated) : null;
 
   let status = 'clean';
   let exitCode = 0;
-  if (errors.length > 0) {
+  if (errors.length > 0 || (evalResults && evalResults.failed > 0)) {
     status = 'error';
     exitCode = 2;
   } else if (warnings.length > 0) {
@@ -1219,14 +1262,19 @@ export function runLint(rawOptions = {}) {
     warnings,
     collisions,
     tokenTax: {
+      client: profile.name,
       totalMetadataChars,
       totalMetadataTokens,
-      maxStartupChars: MAX_STARTUP_CHARS,
-      maxStartupTokens: MAX_STARTUP_TOKENS,
+      maxStartupChars: warnChars,
+      ceilingChars,
+      maxStartupTokens: warnTokens,
       ceilingPercent,
+      truncatedSkills,
       topOffenders,
       skills: skillStats,
     },
+    dietPlans,
+    evalResults,
     promptResults,
     testPrompt: testPrompt ?? null,
     exitCode,
@@ -1249,8 +1297,50 @@ export function formatReport(report, options = {}) {
       if (r.negativeMatches.length > 0) details.push(`neg: ${r.negativeMatches.join(', ')}`);
       lines.push(`- ${r.verdict} \`${r.name}\` (score ${r.score})${details.length ? ` — ${details.join(' | ')}` : ''}`);
     }
-    if (report.errors.length === 0 && report.warnings.length === 0) {
+    if (report.evalResults) {
+    lines.push(`EVAL SUITE: ${report.evalResults.passed}/${report.evalResults.total} passed (${report.evalResults.failed} failed)`);
+    for (const res of report.evalResults.results) {
+      const icon = res.passed ? 'PASS' : 'FAIL';
+      const detail = res.passed ? `-> \`${res.actual}\` (${res.verdict})` : res.reasons.join('; ');
+      lines.push(`- ${icon}: "${res.prompt}" ${detail}`);
+    }
+    return lines.join('\n');
+  }
+
+  if (report.dietPlans && report.dietPlans.length > 0) {
+    lines.push('DIET BLUEPRINT:');
+    for (const plan of report.dietPlans) {
+      lines.push(`- \`${plan.relPath}\`: ${plan.beforeLines} lines (~${plan.beforeTokens} tok) -> ${plan.afterLines} lines (~${plan.afterTokens} tok, -${plan.percentSaved}%)`);
+      for (const mv of plan.moves) {
+        lines.push(`  - Move \`## ${mv.heading}\` (line ${mv.startLine}, ${mv.lineCount} lines, ~${mv.tokens} tok) -> \`${mv.suggestedRef}\``);
+      }
+    }
+    lines.push('');
+  }
+
+  if (report.errors.length === 0 && report.warnings.length === 0) {
       return lines.join('\n');
+    }
+    lines.push('');
+  }
+
+  if (report.evalResults) {
+    lines.push(`EVAL SUITE: ${report.evalResults.passed}/${report.evalResults.total} passed (${report.evalResults.failed} failed)`);
+    for (const res of report.evalResults.results) {
+      const icon = res.passed ? 'PASS' : 'FAIL';
+      const detail = res.passed ? `-> \`${res.actual}\` (${res.verdict})` : res.reasons.join('; ');
+      lines.push(`- ${icon}: "${res.prompt}" ${detail}`);
+    }
+    return lines.join('\n');
+  }
+
+  if (report.dietPlans && report.dietPlans.length > 0) {
+    lines.push('DIET BLUEPRINT:');
+    for (const plan of report.dietPlans) {
+      lines.push(`- \`${plan.relPath}\`: ${plan.beforeLines} lines (~${plan.beforeTokens} tok) -> ${plan.afterLines} lines (~${plan.afterTokens} tok, -${plan.percentSaved}%)`);
+      for (const mv of plan.moves) {
+        lines.push(`  - Move \`## ${mv.heading}\` (line ${mv.startLine}, ${mv.lineCount} lines, ~${mv.tokens} tok) -> \`${mv.suggestedRef}\``);
+      }
     }
     lines.push('');
   }

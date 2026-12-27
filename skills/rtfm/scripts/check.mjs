@@ -12,6 +12,7 @@ import {
   extractExportSubpaths,
   extractExportsDetailed,
   findNodeModulesRoot,
+  hasVerbatimModuleSyntax,
   inspectNodePackage,
   isDtsFile,
   lineNumberAt,
@@ -39,6 +40,7 @@ import {
   parseCargoToml,
   parseRustImports,
 } from './rust-inspector.mjs';
+import { discoverWorkspaces, lookupSignature } from './signature-lookup.mjs';
 
 export {
   parsePackageJson,
@@ -58,9 +60,11 @@ export {
   parseCargoLock,
   inspectRustWorkspace,
   parseRustImports,
+  discoverWorkspaces,
+  lookupSignature,
 };
 
-export const RULES_VERSION = '1.2.0';
+export const RULES_VERSION = '2.0.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const MANIFEST_NAMES = [
@@ -98,6 +102,9 @@ const HELP_TEXT = [
   'Options:',
   '  --root <dir>         Workspace root directory (default: current directory)',
   '  --file <path>        Target source file (.js/.ts/.py/.rs) to check imports (repeatable)',
+  '  --lookup <pkg> [sym] Extract live local signature & related types for a package symbol',
+  '  --symbol <name>      Explicit symbol name for --lookup (alternative to positional/pkg:sym)',
+  '  --workspaces         Discover monorepo workspaces (npm, pnpm, Cargo) in Reality Sheet',
   '  --check-skills       Scan installed SKILL.md files for outdated versions or broken imports',
   '  --skills-dir <dir>   Skills directory for --check-skills (default: <root>/.agents/skills)',
   '  --no-go-doc          Skip invoking read-only go list / go doc commands',
@@ -188,6 +195,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
   const opts = {
     root: process.cwd(),
     files: [],
+    lookup: undefined,
+    symbol: undefined,
+    workspaces: false,
     checkSkills: false,
     skillsDir: undefined,
     noGoDoc: false,
@@ -202,8 +212,34 @@ export function parseArgs(argv = process.argv.slice(2)) {
     if (arg === '--help' || arg === '-h') opts.help = true;
     else if (arg === '--force') opts.force = true;
     else if (arg === '--json') opts.json = true;
+    else if (arg === '--workspaces') opts.workspaces = true;
     else if (arg === '--check-skills') opts.checkSkills = true;
     else if (arg === '--no-go-doc') opts.noGoDoc = true;
+    else if (arg === '--lookup') {
+      const val = readValueArg(argv, i, '--lookup');
+      if (val.includes(':') && !val.startsWith('@')) {
+        const [p, s] = val.split(':');
+        opts.lookup = p;
+        opts.symbol = opts.symbol ?? s;
+      } else {
+        opts.lookup = val;
+        if (argv[i + 2] && !argv[i + 2].startsWith('-')) {
+          opts.symbol = opts.symbol ?? argv[i + 2];
+          i++;
+        }
+      }
+      i++;
+    } else if (arg.startsWith('--lookup=')) {
+      const val = arg.slice('--lookup='.length);
+      if (val.includes(':') && !val.startsWith('@')) {
+        const [p, s] = val.split(':');
+        opts.lookup = p;
+        opts.symbol = opts.symbol ?? s;
+      } else {
+        opts.lookup = val;
+      }
+    } else if (arg === '--symbol') { opts.symbol = readValueArg(argv, i, '--symbol'); i++; }
+    else if (arg.startsWith('--symbol=')) opts.symbol = arg.slice('--symbol='.length);
     else if (arg === '--root') { opts.root = path.resolve(readValueArg(argv, i, '--root')); i++; }
     else if (arg.startsWith('--root=')) opts.root = path.resolve(arg.slice('--root='.length));
     else if (arg === '--file') { opts.files.push(path.resolve(readValueArg(argv, i, '--file'))); i++; }
@@ -218,6 +254,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
   return {
     root: opts.root,
     files: opts.files,
+    lookup: opts.lookup,
+    symbol: opts.symbol,
+    workspaces: opts.workspaces,
     checkSkills: opts.checkSkills,
     skillsDir: opts.skillsDir ?? path.join(opts.root, '.agents', 'skills'),
     noGoDoc: opts.noGoDoc,
@@ -376,6 +415,16 @@ export function checkSourceFileDrift(filePath, root, nodePackages, options = {})
       continue;
     }
 
+    if (imp.kind === 'cjs' && pkgInfo.isEsmOnly) {
+      findings.push({
+        rule: 'CJS_REQUIRE_ESM',
+        severity: 'HIGH',
+        file: relFile,
+        line: imp.line,
+        message: `CommonJS require("${imp.specifier}") targets ESM-only package ${imp.pkgName}@${pkgInfo.version ?? 'unknown'}.`,
+      });
+    }
+
     if (pkgInfo.exportsMap) {
       const subMatch = matchSubpathExport(pkgInfo.exportsMap, imp.subpath);
       if (!subMatch.matched) {
@@ -397,12 +446,15 @@ export function checkSourceFileDrift(filePath, root, nodePackages, options = {})
         const te = resolveDtsEntryForSubpath(pkgInfo.typesPkgDir, pkgInfo.typesPkgJson, imp.subpath, extractExportSubpaths(pkgInfo.typesPkgJson.exports));
         if (te.file) entry = te;
       }
-      meta = entry.file ? extractExportsDetailed(entry.file, { root }) : { symbols: new Set(), complete: false };
+      meta = entry.file ? extractExportsDetailed(entry.file, { root }) : { symbols: new Set(), symbolKinds: new Map(), complete: false };
       if (pkgInfo.subpathMeta) pkgInfo.subpathMeta.set(imp.subpath, meta);
       if (pkgInfo.subpathSymbols) pkgInfo.subpathSymbols.set(imp.subpath, meta.symbols);
     }
 
     if (meta && meta.complete && meta.symbols.size > 0 && imp.names.length > 0) {
+      const isJsSource = /\.[mc]?js$|\.jsx$/i.test(filePath);
+      const isTsSource = /\.[mc]?ts$|\.tsx$/i.test(filePath);
+      const verbatim = options.verbatimModuleSyntax ?? (isTsSource ? hasVerbatimModuleSyntax(root) : false);
       for (const sym of imp.names) {
         if (!meta.symbols.has(sym)) {
           const hint = formatExportHint(sym, meta.symbols);
@@ -413,6 +465,24 @@ export function checkSourceFileDrift(filePath, root, nodePackages, options = {})
             line: imp.line,
             message: `Symbol "${sym}" is not exported by "${imp.specifier}" (installed ${imp.pkgName}@${pkgInfo.version ?? 'unknown'})${hint}`,
           });
+        } else if (meta.symbolKinds && meta.symbolKinds.get(sym) === 'type' && !imp.isTypeOnly) {
+          if (isJsSource) {
+            findings.push({
+              rule: 'TYPE_IMPORT_IN_JS',
+              severity: 'HIGH',
+              file: relFile,
+              line: imp.line,
+              message: `Type-only symbol "${sym}" from "${imp.specifier}" cannot be imported at runtime in JS.`,
+            });
+          } else if (isTsSource && verbatim) {
+            findings.push({
+              rule: 'TYPE_ONLY_VALUE_IMPORT',
+              severity: 'LOW',
+              file: relFile,
+              line: imp.line,
+              message: `Type-only symbol "${sym}" should use "import type" with verbatimModuleSyntax enabled.`,
+            });
+          }
         }
       }
     }
@@ -646,6 +716,28 @@ export function runCheck(rawOptions = {}) {
   const force = Boolean(rawOptions.force);
   const cachePath = rawOptions.cachePath ? path.resolve(rawOptions.cachePath) : path.join(root, '.agents', '.skill-issue-cache.json');
 
+  if (rawOptions.lookup) {
+    const sig = lookupSignature(root, rawOptions.lookup, rawOptions.symbol ?? null, {
+      noGoDoc,
+      cargoRegistryDir: rawOptions.cargoRegistryDir,
+    });
+    return {
+      rulesVersion: RULES_VERSION,
+      root,
+      manifestCount: 0,
+      scannedCount: 0,
+      changedCount: 0,
+      skipped: false,
+      lookupResult: sig,
+      workspaces: [],
+      realitySheet: { node: [], go: null, python: [], rust: null },
+      findings: [],
+      diagnostics: [],
+      exitCode: sig.found ? 0 : 1,
+    };
+  }
+
+  const workspaces = rawOptions.workspaces ? discoverWorkspaces(root) : [];
   const manifestEntries = discoverManifests(root);
   const manifestHashes = {};
   for (const [name, entry] of Object.entries(manifestEntries)) {
@@ -656,7 +748,7 @@ export function runCheck(rawOptions = {}) {
   const dirtyGitFiles = explicitFiles.length === 0 ? getDirtyGitSourceFiles(root) : [];
   const targetFiles = explicitFiles.length > 0 ? explicitFiles : dirtyGitFiles;
 
-  const canSkip = !force && explicitFiles.length === 0 && !checkSkills && dirtyGitFiles.length === 0;
+  const canSkip = !force && explicitFiles.length === 0 && !checkSkills && !rawOptions.workspaces && dirtyGitFiles.length === 0;
   const cache = readCache(cachePath);
   const prev = cache.rtfm;
   if (
@@ -811,6 +903,8 @@ export function runCheck(rawOptions = {}) {
     scannedCount: manifestCount,
     changedCount,
     skipped: false,
+    lookupResult: null,
+    workspaces,
     realitySheet: {
       node: nodeSummary,
       go: goInfo,
@@ -825,6 +919,23 @@ export function runCheck(rawOptions = {}) {
 
 export function formatReport(report, options = {}) {
   if (options.json) return JSON.stringify(report, null, 2);
+  if (report.lookupResult) {
+    const lr = report.lookupResult;
+    if (!lr.found) {
+      return `NOT FOUND: ${lr.package}${lr.symbol ? `.${lr.symbol}` : ''} (${lr.ecosystem}${lr.version ? `@${lr.version}` : ''})`;
+    }
+    const lines = [
+      `SIGNATURE: ${lr.package}${lr.symbol ? `.${lr.symbol}` : ''} (${lr.ecosystem}${lr.version ? `@${lr.version}` : ''})`,
+    ];
+    for (const sig of lr.signatures) {
+      lines.push(sig);
+    }
+    if (lr.relatedTypes && lr.relatedTypes.length > 0) {
+      lines.push('', '## Related Types');
+      for (const rt of lr.relatedTypes) lines.push(rt);
+    }
+    return lines.join('\n');
+  }
   if (report.skipped && report.findings.length === 0) {
     return `OK: ${report.manifestCount} manifests verified (0 changed, 0 scanned).`;
   }
@@ -879,6 +990,13 @@ export function formatReport(report, options = {}) {
       const ver = c.installed ? c.installed : 'not in Cargo.lock';
       const tag = c.dev ? ' (dev)' : '';
       lines.push(`- \`${c.pkgName}\`: declared \`${c.declared}\`, locked \`${ver}\`${tag}`);
+    }
+  }
+
+  if (report.workspaces && report.workspaces.length > 0) {
+    lines.push('### Workspaces');
+    for (const ws of report.workspaces) {
+      lines.push(`- \`${ws.name}\` (${ws.ecosystem}) — \`${ws.relPath}\``);
     }
   }
 

@@ -16,6 +16,8 @@ import {
   parseCargoLock,
   inspectRustWorkspace,
   parseRustImports,
+  discoverWorkspaces,
+  lookupSignature,
   suggestExports,
   discoverPythonVenv,
   inspectPythonVenv,
@@ -345,5 +347,53 @@ describe('rtfm', () => {
     );
     const skillDrift = runCheck({ root, checkSkills: true, skillsDir: path.join(root, 'rust_skills'), noGoDoc: true });
     assert.ok(skillDrift.findings.some((f) => f.rule === 'SKILL_VERSION_DRIFT' && f.message.includes('tokio')));
+  });
+
+  it('supports --lookup live signatures, monorepo workspaces, CJS_REQUIRE_ESM, and TYPE_IMPORT_IN_JS', () => {
+    const root = materializeDriftedProject();
+
+    // Node/TS --lookup with related interface extraction
+    const nodeSig = lookupSignature(root, 'acme-sdk', 'createClient');
+    assert.equal(nodeSig.found, true);
+    assert.match(nodeSig.signatures[0], /createClient\(options: ClientOptions\): Client/);
+    assert.ok(nodeSig.relatedTypes.some((t) => t.includes('interface ClientOptions')));
+
+    // Python --lookup from .venv
+    const pySig = lookupSignature(root, 'fastapi', 'FastAPI');
+    assert.equal(pySig.found, true);
+    assert.match(pySig.signatures[0], /class FastAPI/);
+
+    // Rust --lookup from mocked cargo registry
+    const cargoReg = makeTempDir();
+    const tokioSrc = path.join(cargoReg, 'index-1', 'tokio-1.41.1', 'src');
+    fs.mkdirSync(tokioSrc, { recursive: true });
+    fs.writeFileSync(path.join(tokioSrc, 'lib.rs'), 'pub fn spawn<F>(future: F) -> JoinHandle<F::Output> {}\n', 'utf8');
+    const rsSig = lookupSignature(root, 'tokio', 'spawn', { cargoRegistryDir: cargoReg });
+    assert.equal(rsSig.found, true);
+    assert.match(rsSig.signatures[0], /pub fn spawn/);
+
+    // Monorepo workspace discovery (npm + pnpm + Cargo)
+    const mono = makeTempDir();
+    fs.mkdirSync(path.join(mono, 'packages', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(mono, 'package.json'), JSON.stringify({ name: 'root', workspaces: ['packages/*'] }), 'utf8');
+    fs.writeFileSync(path.join(mono, 'packages', 'core', 'package.json'), JSON.stringify({ name: '@mono/core', version: '1.0.0' }), 'utf8');
+    fs.mkdirSync(path.join(mono, 'crates', 'engine'), { recursive: true });
+    fs.writeFileSync(path.join(mono, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\n', 'utf8');
+    fs.writeFileSync(path.join(mono, 'crates', 'engine', 'Cargo.toml'), '[package]\nname = "engine"\nversion = "0.1.0"\n', 'utf8');
+    const ws = discoverWorkspaces(mono);
+    assert.ok(ws.some((w) => w.ecosystem === 'node' && w.name === '@mono/core'));
+    assert.ok(ws.some((w) => w.ecosystem === 'rust' && w.name === 'engine'));
+
+    // CJS_REQUIRE_ESM + TYPE_IMPORT_IN_JS
+    const esmDir = path.join(root, 'node_modules', 'esm-only');
+    fs.mkdirSync(esmDir, { recursive: true });
+    fs.writeFileSync(path.join(esmDir, 'package.json'), JSON.stringify({ name: 'esm-only', version: '1.0.0', type: 'module', exports: './index.js' }), 'utf8');
+    fs.writeFileSync(path.join(esmDir, 'index.js'), 'export const hello = 1;\n', 'utf8');
+    const badJs = path.join(root, 'bad.js');
+    fs.writeFileSync(badJs, "const esm = require('esm-only');\nimport { ClientOptions } from 'acme-sdk';\n", 'utf8');
+    const badReport = runCheck({ root, files: [badJs], noGoDoc: true });
+    assert.equal(badReport.exitCode, 2);
+    assert.ok(badReport.findings.some((f) => f.rule === 'CJS_REQUIRE_ESM'));
+    assert.ok(badReport.findings.some((f) => f.rule === 'TYPE_IMPORT_IN_JS'));
   });
 });

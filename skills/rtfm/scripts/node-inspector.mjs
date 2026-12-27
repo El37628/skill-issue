@@ -441,14 +441,37 @@ export function resolveDtsEntryForSubpath(pkgDir, pkgJson, subpath, exportsMap) 
   return { matched: true, file: candidate };
 }
 
+export function hasVerbatimModuleSyntax(root) {
+  const tsPath = path.join(root, 'tsconfig.json');
+  if (!fs.existsSync(tsPath)) return false;
+  try {
+    const parsed = JSON.parse(stripJsonc(fs.readFileSync(tsPath, 'utf8')));
+    return Boolean(parsed && parsed.compilerOptions && parsed.compilerOptions.verbatimModuleSyntax === true);
+  } catch {
+    return false;
+  }
+}
+
+function hasRequireCondition(exportsField) {
+  if (!exportsField) return false;
+  if (typeof exportsField === 'string') return /\.cjs$/.test(exportsField);
+  if (Array.isArray(exportsField)) return exportsField.some(hasRequireCondition);
+  if (typeof exportsField === 'object') {
+    if ('require' in exportsField) return true;
+    return Object.values(exportsField).some(hasRequireCondition);
+  }
+  return false;
+}
+
 export function extractExportsDetailed(entryFile, options = {}) {
   const visited = options.visited ?? new Set();
   const root = options.root ?? null;
   const symbols = new Set();
+  const symbolKinds = new Map();
   let complete = true;
 
   if (!entryFile || !fs.existsSync(entryFile)) {
-    return { symbols, complete: false };
+    return { symbols, symbolKinds, complete: false };
   }
   let realFile;
   try {
@@ -457,7 +480,7 @@ export function extractExportsDetailed(entryFile, options = {}) {
     realFile = path.resolve(entryFile);
   }
   if (visited.has(realFile)) {
-    return { symbols, complete: true };
+    return { symbols, symbolKinds, complete: true };
   }
   visited.add(realFile);
 
@@ -465,25 +488,33 @@ export function extractExportsDetailed(entryFile, options = {}) {
   try {
     raw = fs.readFileSync(realFile, 'utf8');
   } catch {
-    return { symbols, complete: false };
+    return { symbols, symbolKinds, complete: false };
   }
 
   const text = stripCommentsPreserveLines(raw);
   const dir = path.dirname(realFile);
   const isJsFile = /\.[mc]?js$|\.jsx$/i.test(realFile) && !isDtsFile(realFile);
 
-  const declRe = /^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
+  const declRe = /^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
   let m;
   while ((m = declRe.exec(text)) !== null) {
-    symbols.add(m[1]);
+    const kw = m[1];
+    const sym = m[2];
+    symbols.add(sym);
+    const kind = kw === 'interface' || kw === 'type' ? 'type' : 'value';
+    if (!symbolKinds.has(sym) || kind === 'value') {
+      symbolKinds.set(sym, kind);
+    }
   }
   if (/^\s*export\s+default\b/m.test(text)) {
     symbols.add('default');
+    symbolKinds.set('default', 'value');
   }
 
-  const starAsRe = /^\s*export\s+(?:type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]/gm;
+  const starAsRe = /^\s*export\s+(type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]/gm;
   while ((m = starAsRe.exec(text)) !== null) {
-    symbols.add(m[1]);
+    symbols.add(m[2]);
+    symbolKinds.set(m[2], m[1] ? 'type' : 'value');
   }
 
   const starRe = /^\s*export\s+(?:type\s+)?\*\s+from\s+['"]([^'"]+)['"]/gm;
@@ -494,7 +525,12 @@ export function extractExportsDetailed(entryFile, options = {}) {
       if (target) {
         const sub = extractExportsDetailed(target, { visited, root });
         for (const sym of sub.symbols) {
-          if (sym !== 'default') symbols.add(sym);
+          if (sym !== 'default') {
+            symbols.add(sym);
+            if (sub.symbolKinds && sub.symbolKinds.has(sym)) {
+              symbolKinds.set(sym, sub.symbolKinds.get(sym));
+            }
+          }
         }
         if (!sub.complete) complete = false;
       } else {
@@ -510,7 +546,12 @@ export function extractExportsDetailed(entryFile, options = {}) {
         if (extEntry.file) {
           const sub = extractExportsDetailed(extEntry.file, { visited, root });
           for (const sym of sub.symbols) {
-            if (sym !== 'default') symbols.add(sym);
+            if (sym !== 'default') {
+              symbols.add(sym);
+              if (sub.symbolKinds && sub.symbolKinds.has(sym)) {
+                symbolKinds.set(sym, sub.symbolKinds.get(sym));
+              }
+            }
           }
           if (!sub.complete) complete = false;
         } else {
@@ -524,22 +565,28 @@ export function extractExportsDetailed(entryFile, options = {}) {
     }
   }
 
-  const braceRe = /^\s*export\s+(?:type\s+)?\{([^}]*)\}(?:\s*from\s+['"]([^'"]+)['"])?/gm;
+  const braceRe = /^\s*export\s+(type\s+)?\{([^}]*)\}(?:\s*from\s+['"]([^'"]+)['"])?/gm;
   while ((m = braceRe.exec(text)) !== null) {
-    for (const s of parseNamedSpecifiers(m[1])) {
+    const isTypeExport = Boolean(m[1]);
+    for (const s of parseNamedSpecifiers(m[2])) {
       symbols.add(s.exported);
+      if (!symbolKinds.has(s.exported)) {
+        symbolKinds.set(s.exported, isTypeExport ? 'type' : 'value');
+      }
     }
   }
 
   const eqMatch = text.match(/^\s*export\s*=\s*([A-Za-z_$][\w$]*)/m);
   if (eqMatch) {
     symbols.add('default');
+    symbolKinds.set('default', 'value');
     const nsBody = extractNamespaceBody(text, eqMatch[1]);
     if (nsBody !== null) {
-      const nsDeclRe = /^\s*(?:export\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
+      const nsDeclRe = /^\s*(?:export\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
       let nm;
       while ((nm = nsDeclRe.exec(nsBody)) !== null) {
-        symbols.add(nm[1]);
+        symbols.add(nm[2]);
+        symbolKinds.set(nm[2], nm[1] === 'interface' || nm[1] === 'type' ? 'type' : 'value');
       }
     } else {
       complete = false;
@@ -548,11 +595,14 @@ export function extractExportsDetailed(entryFile, options = {}) {
 
   if (isJsFile && ((symbols.size === 0 && complete) || /\bmodule\.exports\b/.test(text) || /\bexports\./.test(text))) {
     const cjs = extractCjsExports(text);
-    for (const sym of cjs.symbols) symbols.add(sym);
+    for (const sym of cjs.symbols) {
+      symbols.add(sym);
+      symbolKinds.set(sym, 'value');
+    }
     if (!cjs.complete) complete = false;
   }
 
-  return { symbols, complete };
+  return { symbols, symbolKinds, complete };
 }
 
 export function extractDtsExports(entryFile, visited = new Set()) {
@@ -610,7 +660,13 @@ export function inspectNodePackage(root, pkgName) {
 
   const rootExtracted = rootEntry.file
     ? extractExportsDetailed(rootEntry.file, { root })
-    : { symbols: new Set(), complete: false };
+    : { symbols: new Set(), symbolKinds: new Map(), complete: false };
+
+  const isEsmOnly = Boolean(
+    parsed.raw.type === 'module' &&
+    !hasRequireCondition(parsed.raw.exports) &&
+    !(typeof parsed.raw.main === 'string' && parsed.raw.main.endsWith('.cjs'))
+  );
 
   const subpathSymbols = new Map([['.', rootExtracted.symbols]]);
   const subpathMeta = new Map([['.', rootExtracted]]);
@@ -642,6 +698,8 @@ export function inspectNodePackage(root, pkgName) {
     exportsMap,
     exportsList,
     symbols: rootExtracted.symbols,
+    symbolKinds: rootExtracted.symbolKinds ?? new Map(),
+    isEsmOnly,
     complete: rootExtracted.complete,
     subpathSymbols,
     subpathMeta,
@@ -654,11 +712,12 @@ export function parseSourceImports(content, options = {}) {
   const cleaned = stripCommentsPreserveLines(String(content ?? ''));
   const imports = [];
 
-  const importRe = /(?:^|[\n;])\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g;
+  const importRe = /(?:^|[\n;])\s*import\s+(type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g;
   let m;
   while ((m = importRe.exec(cleaned)) !== null) {
-    const clause = m[1].trim();
-    const specifier = m[2].trim();
+    const isTypeOnly = Boolean(m[1]);
+    const clause = m[2].trim();
+    const specifier = m[3].trim();
     if (
       specifier.startsWith('.') ||
       specifier.startsWith('/') ||
@@ -690,7 +749,7 @@ export function parseSourceImports(content, options = {}) {
     }
 
     const { pkgName, subpath } = splitModuleSpecifier(specifier);
-    imports.push({ specifier, pkgName, subpath, names, defaultImport, isNamespace, line, kind: 'esm' });
+    imports.push({ specifier, pkgName, subpath, names, defaultImport, isNamespace, isTypeOnly, line, kind: 'esm' });
   }
 
   const sideEffectRe = /(?:^|[\n;])\s*import\s+['"]([^'"]+)['"]/g;
