@@ -87,8 +87,10 @@ jobs:
           node bin/cli.mjs check --skills-dir skills --strict --no-rtfm --sarif "$OUT_DIR/report.sarif" --html "$OUT_DIR/report.html" --cache "$OUT_DIR/cache.json" --force
           node -e "
             const fs = require('node:fs');
-            const sarif = JSON.parse(fs.readFileSync('$OUT_DIR/report.sarif', 'utf8'));
-            const html = fs.readFileSync('$OUT_DIR/report.html', 'utf8');
+            const path = require('node:path');
+            const outDir = process.argv[1];
+            const sarif = JSON.parse(fs.readFileSync(path.join(outDir, 'report.sarif'), 'utf8'));
+            const html = fs.readFileSync(path.join(outDir, 'report.html'), 'utf8');
             if (sarif.version !== '2.1.0' || sarif.runs.length !== 3) {
               console.error('Unexpected merged SARIF:', sarif);
               process.exit(1);
@@ -98,7 +100,7 @@ jobs:
               process.exit(1);
             }
             console.log('OK: unified CLI merged SARIF (3 runs) and HTML dashboard valid.');
-          "
+          " "$OUT_DIR"
       - name: Verify zero node_modules in repository
         run: |
           node -e "
