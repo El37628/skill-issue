@@ -1,5 +1,6 @@
 ---
 name: token-diet
+license: MIT
 description: Validates SKILL.md YAML frontmatter, estimates startup metadata token budgets, flags bloated bodies, detects trigger keyword overlap, and dry-runs prompt routing. Use ONLY when authoring, linting, shrinking, or debugging silent non-triggers and overlapping descriptions across skills. Do NOT use when auditing security or lockfiles, or when inspecting project dependencies and library APIs.
 ---
 

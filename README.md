@@ -109,3 +109,7 @@ node --test
 ```
 
 See [AGENTS.md](./AGENTS.md), [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), and [docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md) for engineering invariants and design details.
+
+## License
+
+[MIT](./LICENSE) — Copyright (c) 2026 El37628.

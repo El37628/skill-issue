@@ -1,5 +1,6 @@
 ---
 name: trust-issues
+license: MIT
 description: Audits locally installed agent skills offline for tampering, suspicious supply-chain artifacts, and hidden instruction risks using deterministic SHA-256 caching. Use ONLY when asked to security-audit installed skills, verify lockfile hashes after installing or updating skills, or investigate a suspicious skill folder. Do NOT use when linting SKILL.md frontmatter or token budgets, checking package API drift, or reviewing ordinary application source code.
 ---
 
