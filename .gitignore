@@ -1,0 +1,4 @@
+node_modules/
+.agents/.skill-issue-cache.json
+.DS_Store
+Thumbs.db

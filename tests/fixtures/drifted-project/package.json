@@ -1,0 +1,9 @@
+{
+  "name": "drifted-project",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "acme-sdk": "^2.0.0",
+    "lodash-mini": "^1.0.0"
+  }
+}

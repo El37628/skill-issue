@@ -1,0 +1,296 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it, after } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import {
+  extractDtsExports,
+  extractExportsDetailed,
+  parseGoMod,
+  parseRequirementsTxt,
+  parsePyprojectToml,
+  parsePythonImports,
+  discoverPythonVenv,
+  inspectPythonVenv,
+  runCheck,
+  formatReport,
+} from '../skills/rtfm/scripts/check.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+const DRIFTED_FIXTURE = path.join(REPO_ROOT, 'tests', 'fixtures', 'drifted-project');
+
+const tempDirs = [];
+function makeTempDir(prefix = 'skill-issue-rtfm-') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+function copyDir(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    if (entry.isDirectory()) copyDir(srcPath, destPath);
+    else if (entry.isFile()) fs.copyFileSync(srcPath, destPath);
+  }
+}
+
+function materializeDriftedProject() {
+  const root = makeTempDir();
+  copyDir(DRIFTED_FIXTURE, root);
+  // Materialize node_modules and .venv strictly inside the temp dir (never in repo)
+  fs.renameSync(path.join(root, 'mock_modules'), path.join(root, 'node_modules'));
+  fs.renameSync(path.join(root, 'mock_venv'), path.join(root, '.venv'));
+  return root;
+}
+
+after(() => {
+  for (const dir of tempDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('rtfm', () => {
+  it('hashes manifests, skips unchanged clean runs, and rescans on manifest change', () => {
+    const root = materializeDriftedProject();
+
+    const first = runCheck({ root, noGoDoc: true });
+    assert.equal(first.exitCode, 0);
+    assert.equal(first.manifestCount, 4);
+    assert.equal(first.skipped, false);
+    const acme = first.realitySheet.node.find((p) => p.name === 'acme-sdk');
+    assert.equal(acme.installed, '2.1.0');
+    assert.ok(acme.symbols.includes('createClient'));
+    assert.ok(acme.symbols.includes('helperA'));
+    assert.ok(acme.symbols.includes('renamedB'));
+    assert.ok(!acme.symbols.includes('legacyConnect'));
+
+    const second = runCheck({ root, noGoDoc: true });
+    assert.equal(second.exitCode, 0);
+    assert.equal(second.skipped, true);
+    assert.equal(formatReport(second), 'OK: 4 manifests verified (0 changed, 0 scanned).');
+
+    const pkgPath = path.join(root, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkg.dependencies['acme-sdk'] = '^2.1.0';
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2), 'utf8');
+
+    const third = runCheck({ root, noGoDoc: true });
+    assert.equal(third.skipped, false);
+    assert.equal(third.exitCode, 0);
+  });
+
+  it('extracts .d.ts re-exports and flags missing symbols and subpaths in drifted source files', () => {
+    const root = materializeDriftedProject();
+    const dtsExports = extractDtsExports(path.join(root, 'node_modules', 'acme-sdk', 'index.d.ts'));
+    assert.ok(dtsExports.has('createClient'));
+    assert.ok(dtsExports.has('ClientOptions'));
+    assert.ok(dtsExports.has('SDK_VERSION'));
+    assert.ok(dtsExports.has('helperA'));
+    assert.ok(dtsExports.has('renamedB'));
+    assert.ok(!dtsExports.has('helperB'));
+
+    const report = runCheck({
+      root,
+      files: [path.join(root, 'src', 'app.ts')],
+      noGoDoc: true,
+    });
+    assert.equal(report.exitCode, 2);
+    assert.ok(report.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.line === 1 && f.message.includes('legacyConnect')));
+    assert.ok(report.findings.some((f) => f.rule === 'MISSING_SUBPATH_EXPORT' && f.line === 2 && f.message.includes('./subpath')));
+    assert.ok(!report.findings.some((f) => f.message.includes('createClient')));
+    assert.ok(!report.findings.some((f) => f.message.includes('formatDate')));
+  });
+
+  it('parses go.mod direct and indirect dependencies with --no-go-doc', () => {
+    const parsed = parseGoMod(path.join(DRIFTED_FIXTURE, 'go.mod'));
+    assert.equal(parsed.exists, true);
+    assert.equal(parsed.module, 'example.com/demo');
+    assert.equal(parsed.goVersion, '1.22');
+    assert.equal(parsed.requires.length, 2);
+    assert.deepEqual(parsed.requires[0], { module: 'github.com/gin-gonic/gin', version: 'v1.10.0', indirect: false });
+    assert.deepEqual(parsed.requires[1], { module: 'golang.org/x/sync', version: 'v0.8.0', indirect: true });
+  });
+
+  it('parses Python manifests and inspects both Windows and POSIX venv layouts', () => {
+    const reqs = parseRequirementsTxt(path.join(DRIFTED_FIXTURE, 'requirements.txt'));
+    assert.equal(reqs.length, 2);
+    assert.equal(reqs[0].name, 'fastapi');
+    assert.equal(reqs[0].constraint, '==0.115.0');
+
+    const pyproj = parsePyprojectToml(path.join(DRIFTED_FIXTURE, 'pyproject.toml'));
+    assert.equal(pyproj.length, 2);
+    assert.equal(pyproj[0].name, 'httpx');
+    assert.equal(pyproj[1].name, 'uvicorn');
+
+    const winRoot = materializeDriftedProject();
+    const winVenv = discoverPythonVenv(winRoot);
+    assert.ok(winVenv);
+    const winPkgs = inspectPythonVenv(winVenv.sitePackages);
+    assert.equal(winPkgs.get('fastapi').version, '0.115.2');
+    assert.deepEqual(winPkgs.get('fastapi').exports, ['FastAPI']);
+
+    const posixRoot = makeTempDir();
+    const posixSite = path.join(posixRoot, '.venv', 'lib', 'python3.12', 'site-packages');
+    fs.mkdirSync(path.join(posixSite, 'httpx-0.27.2.dist-info'), { recursive: true });
+    fs.writeFileSync(
+      path.join(posixSite, 'httpx-0.27.2.dist-info', 'METADATA'),
+      'Name: httpx\nVersion: 0.27.2\n',
+      'utf8'
+    );
+    const posixVenv = discoverPythonVenv(posixRoot);
+    assert.ok(posixVenv);
+    const posixPkgs = inspectPythonVenv(posixVenv.sitePackages);
+    assert.equal(posixPkgs.get('httpx').version, '0.27.2');
+  });
+
+  it('detects outdated versions and broken imports in SKILL.md via --check-skills', () => {
+    const root = materializeDriftedProject();
+    const report = runCheck({
+      root,
+      checkSkills: true,
+      skillsDir: path.join(root, 'mock_skills'),
+      noGoDoc: true,
+    });
+    assert.equal(report.exitCode, 2);
+    assert.ok(report.findings.some((f) => f.rule === 'SKILL_VERSION_DRIFT' && f.message.includes('acme-sdk')));
+    assert.ok(report.findings.some((f) => f.rule === 'SKILL_API_DRIFT' && f.message.includes('legacyConnect')));
+  });
+
+  it('handles malformed package.json and missing manifests gracefully', () => {
+    const root = makeTempDir();
+    fs.writeFileSync(path.join(root, 'package.json'), '{ broken json', 'utf8');
+    const bad = runCheck({ root, noGoDoc: true });
+    assert.equal(bad.exitCode, 2);
+    assert.ok(bad.findings.some((f) => f.rule === 'MANIFEST_PARSE_ERROR'));
+
+    const emptyRoot = makeTempDir();
+    const empty = runCheck({ root: emptyRoot, noGoDoc: true });
+    assert.equal(empty.exitCode, 0);
+    assert.equal(empty.manifestCount, 0);
+  });
+
+  it('ignores path aliases and resolves hoisted node_modules plus @types packages', () => {
+    const monorepoRoot = makeTempDir();
+    const appDir = path.join(monorepoRoot, 'apps', 'web');
+    fs.mkdirSync(path.join(appDir, 'src'), { recursive: true });
+
+    // Hoisted JS-only package + @types package in monorepo root
+    const hoistPkg = path.join(monorepoRoot, 'node_modules', 'plain-lib');
+    const typesPkg = path.join(monorepoRoot, 'node_modules', '@types', 'plain-lib');
+    fs.mkdirSync(hoistPkg, { recursive: true });
+    fs.mkdirSync(typesPkg, { recursive: true });
+    fs.writeFileSync(path.join(hoistPkg, 'package.json'), JSON.stringify({ name: 'plain-lib', version: '3.0.0', main: 'index.js' }), 'utf8');
+    fs.writeFileSync(path.join(hoistPkg, 'index.js'), 'module.exports = { greet: () => "hi" };\n', 'utf8');
+    fs.writeFileSync(path.join(typesPkg, 'package.json'), JSON.stringify({ name: '@types/plain-lib', version: '3.0.0', types: 'index.d.ts' }), 'utf8');
+    fs.writeFileSync(path.join(typesPkg, 'index.d.ts'), 'export declare function greet(): string;\n', 'utf8');
+
+    fs.writeFileSync(path.join(appDir, 'package.json'), JSON.stringify({
+      name: 'web',
+      dependencies: { 'plain-lib': '^3.0.0' },
+      imports: { '#internal/*': './src/internal/*.js' },
+    }), 'utf8');
+    fs.writeFileSync(path.join(appDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: {
+        paths: { '@custom/*': ['src/custom/*'] },
+      },
+    }), 'utf8');
+    const srcFile = path.join(appDir, 'src', 'main.ts');
+    fs.writeFileSync(srcFile, [
+      "import { helper } from '@/lib/helper';",
+      "import { util } from '~/utils';",
+      "import { secret } from '#internal/secret';",
+      "import { custom } from '@custom/mod';",
+      "import { greet } from 'plain-lib';",
+      'export const out = { helper, util, secret, custom, greet };',
+    ].join('\n'), 'utf8');
+
+    const report = runCheck({ root: appDir, files: [srcFile], noGoDoc: true });
+    assert.equal(report.exitCode, 0, formatReport(report));
+    assert.equal(report.findings.length, 0);
+  });
+
+  it('tracks complete vs incomplete .d.ts exports and handles export = Namespace', () => {
+    const root = makeTempDir();
+    const nm = path.join(root, 'node_modules');
+
+    const incDir = path.join(nm, 'reexp-lib');
+    fs.mkdirSync(incDir, { recursive: true });
+    fs.writeFileSync(path.join(incDir, 'package.json'), JSON.stringify({ name: 'reexp-lib', version: '1.0.0', types: 'index.d.ts' }), 'utf8');
+    fs.writeFileSync(path.join(incDir, 'index.d.ts'), "export declare function known(): void;\nexport * from 'missing-upstream';\n", 'utf8');
+
+    const nsDir = path.join(nm, 'ns-lib');
+    fs.mkdirSync(nsDir, { recursive: true });
+    fs.writeFileSync(path.join(nsDir, 'package.json'), JSON.stringify({ name: 'ns-lib', version: '1.0.0', types: 'index.d.ts' }), 'utf8');
+    fs.writeFileSync(path.join(nsDir, 'index.d.ts'), 'declare namespace NsLib {\n  export function alpha(): void;\n  export const beta: number;\n}\nexport = NsLib;\n', 'utf8');
+
+    const incMeta = extractExportsDetailed(path.join(incDir, 'index.d.ts'), { root });
+    assert.equal(incMeta.complete, false);
+    assert.ok(incMeta.symbols.has('known'));
+
+    const nsMeta = extractExportsDetailed(path.join(nsDir, 'index.d.ts'), { root });
+    assert.equal(nsMeta.complete, true);
+    assert.ok(nsMeta.symbols.has('alpha'));
+    assert.ok(nsMeta.symbols.has('beta'));
+
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ dependencies: { 'reexp-lib': '^1.0.0', 'ns-lib': '^1.0.0' } }), 'utf8');
+    const srcFile = path.join(root, 'index.ts');
+    fs.writeFileSync(srcFile, [
+      "import { dynamicFromUpstream } from 'reexp-lib';",
+      "import { alpha, missingNsSym } from 'ns-lib';",
+      'export { dynamicFromUpstream, alpha, missingNsSym };',
+    ].join('\n'), 'utf8');
+
+    const report = runCheck({ root, files: [srcFile], noGoDoc: true });
+    assert.equal(report.exitCode, 2);
+    assert.ok(!report.findings.some((f) => f.message.includes('dynamicFromUpstream')));
+    assert.ok(report.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('missingNsSym')));
+  });
+
+  it('flags declared major version mismatch, skips migration lines in skills, and checks Python imports', () => {
+    const root = materializeDriftedProject();
+    const pkgPath = path.join(root, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    pkg.dependencies['acme-sdk'] = '^1.0.0';
+    pkg.dependencies['missing-dep'] = '^1.0.0';
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2), 'utf8');
+
+    const manifestReport = runCheck({ root, noGoDoc: true });
+    assert.equal(manifestReport.exitCode, 1, formatReport(manifestReport));
+    assert.ok(manifestReport.findings.some((f) => f.rule === 'VERSION_MISMATCH' && f.message.includes('acme-sdk')));
+    assert.ok(manifestReport.findings.some((f) => f.rule === 'UNINSTALLED_DEPENDENCY' && f.message.includes('missing-dep')));
+
+    const migSkills = path.join(root, 'mig_skills', 'upgrade-guide');
+    fs.mkdirSync(migSkills, { recursive: true });
+    fs.writeFileSync(
+      path.join(migSkills, 'SKILL.md'),
+      '---\nname: upgrade-guide\ndescription: Migration guide.\n---\n# Upgrade\nMigrating from acme-sdk@1.x to acme-sdk@2.x.\n',
+      'utf8'
+    );
+    const migReport = runCheck({ root, checkSkills: true, skillsDir: path.join(root, 'mig_skills'), noGoDoc: true });
+    assert.ok(!migReport.findings.some((f) => f.rule === 'SKILL_VERSION_DRIFT'));
+
+    const pyFile = path.join(root, 'app.py');
+    fs.writeFileSync(
+      pyFile,
+      [
+        'import os',
+        'from fastapi import FastAPI, MissingSymbol',
+        'import nonexistent_pkg',
+      ].join('\n'),
+      'utf8'
+    );
+    const pyImps = parsePythonImports(fs.readFileSync(pyFile, 'utf8'));
+    assert.equal(pyImps.length, 2);
+
+    const pyReport = runCheck({ root, files: [pyFile], noGoDoc: true });
+    assert.equal(pyReport.exitCode, 2);
+    assert.ok(pyReport.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('MissingSymbol')));
+    assert.ok(pyReport.findings.some((f) => f.rule === 'UNINSTALLED_IMPORT' && f.message.includes('nonexistent_pkg')));
+    assert.ok(!pyReport.findings.some((f) => f.message.includes('FastAPI')));
+  });
+});
