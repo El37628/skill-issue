@@ -3,7 +3,31 @@
 [![CI](https://github.com/El37628/skill-issue/actions/workflows/ci.yml/badge.svg)](https://github.com/El37628/skill-issue/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-A zero-dependency Agent Skills toolkit for AI coding agents (Antigravity, Codex, Claude Code, Cursor, and any `skills.sh`-compatible host). Every skill is self-contained, read-only by default, cross-platform (Windows Native PowerShell + WSL2/Linux), and runs pure Node.js (`>=20`, recommended `22+` LTS) built-in modules only.
+**Static analysis, security auditing, and token-budget hygiene for AI coding agents.**
+
+**Zero dependencies · Pure Node.js 20+ ESM · Read-only by default · Windows Native + WSL2/Linux**
+
+A toolkit of five self-contained Agent Skills (Antigravity, Codex, Claude Code, Cursor, and any `skills.sh`-compatible host) plus an optional unified CLI, single-file HTML dashboard, and reusable GitHub Action.
+
+## Why `skill-issue`?
+
+AI coding agents increasingly load third-party skills, MCP servers, and repo rule files (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules`) with no static checks. `skill-issue` catches five failure modes before they waste context or compromise a workspace:
+
+- **Tampered or obfuscated skills** (`trust-issues`) — supply-chain artifacts, lockfile mismatches, JS/Python/Shell/PowerShell encoded payloads, capability escalations across updates, and untrusted repo auto-exec hooks.
+- **Silent trigger collisions & startup truncation** (`token-diet`) — broken `SKILL.md` frontmatter, bloated bodies, overlapping descriptions, and metadata budgets that exceed client ceilings.
+- **Hallucinated library APIs** (`rtfm`) — imports and `SKILL.md` examples grounded against actually installed Node/TS, Go, Python, and Rust versions and local exports.
+- **MCP poisoning, rug-pulls & schema bloat** (`mcp-diet`) — inline shell wrappers, unpinned packages, hardcoded secrets, tool-description prompt injections, invisible Unicode, schema mutations, and token overhead.
+- **Stale or injected repo instructions** (`rules-diet`) — dead file/script links (with closest-path suggestions), conflicting directives, duplicate rule files, always-loaded bloat, and indirect prompt injection.
+
+## Real-World Catches
+
+Tested against 51 real globally installed skills and configs across Codex, Antigravity, and local workspaces:
+
+- Unwrapped nested namespace skill folders (e.g., `~/.codex/skills/.system/*`) into individual scannable skills instead of one giant folder.
+- Treated 0-byte IDE `mcp_config.json` files cleanly instead of throwing `CONFIG_PARSE_ERROR`.
+- Decoded obfuscated JS, Python (`b64decode`/`fromhex`/`chr`), Shell (octal `$'...'`, piped `base64 -d`), and PowerShell (`-EncodedCommand` UTF-16LE, `FromBase64String`) payloads strictly in memory — while keeping variable-arg Python `b64decode()` at `MEDIUM` to avoid noisy false alarms.
+- Resolved TypeScript NodeNext `.js→.d.ts` barrels, ambient `declare module` subpaths, `typesVersions`, and `.pnpm/node_modules` hidden-store packages.
+- Caught real multi-thousand-token `SKILL.md` bodies, missing trigger boundaries, and MCP `tools/list` rug-pull mutations (via snapshot diffing or opt-in live `--probe`).
 
 ## Included Skills
 
@@ -13,7 +37,7 @@ A zero-dependency Agent Skills toolkit for AI coding agents (Antigravity, Codex,
 | **`token-diet`** | `SKILL.md` YAML frontmatter validator, startup token-tax estimator with top-5 offenders (`--verbose`), `--client` ceiling profiles, `--plan-diet` offload blueprints, TF-IDF + shadowing collision detector, `--eval-suite` regression runner & `--test-prompt` dry-run router | `skills/token-diet/scripts/lint.mjs` |
 | **`rtfm`** | Live dependency, local signature (`--lookup`) & API-drift detector across Node/TS (`.d.ts`, `@types`, hoisted & pnpm `.pnpm` `node_modules`, `typesVersions`, NodeNext `.js→.d.ts` barrels, ambient `declare module`, path aliases, ESM/CJS & type imports), Go (`go.mod` / `go doc`), Python (`.venv` + `.py` imports), Rust (`Cargo.toml`/`Cargo.lock` + `.rs` imports + registry lookup), monorepo `--workspaces`, and `SKILL.md` drift | `skills/rtfm/scripts/check.mjs` |
 | **`mcp-diet`** | MCP server config (JSON + Codex `.codex/config.toml`) & tool-schema auditor with opt-in live stdio `--probe`, tool-description poisoning, invisible Unicode, rug-pull schema diffs, inline shell wrappers, unpinned packages, hardcoded secrets, `--ack` allowlist, `--sarif`, and schema token bloat | `skills/mcp-diet/scripts/audit.mjs` |
-| **`rules-diet`** | Repository instruction & rule-file auditor (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`, `.gemini/rules/`) checking stale file/script references, conflicting directives, duplicate rule files, always-loaded token bloat, and indirect prompt injection (`--sarif`) | `skills/rules-diet/scripts/lint-rules.mjs` |
+| **`rules-diet`** | Repository instruction & rule-file auditor (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursorrules`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`, `.gemini/rules/`) checking stale file/script references (with closest-path suggestions), conflicting directives, duplicate rule files, always-loaded token bloat, `--fail-on`, and indirect prompt injection (`--sarif`) | `skills/rules-diet/scripts/lint-rules.mjs` |
 
 ## Install
 
@@ -125,20 +149,32 @@ node skills/rules-diet/scripts/lint-rules.mjs
 node skills/rules-diet/scripts/lint-rules.mjs --recursive --strict --sarif > rules-diet.sarif
 ```
 
-## CI / GitHub Actions Integration
+## Reusable GitHub Action
 
-Drop this snippet into your repository to scan skills, frontmatter, MCP configs, and rule files on every PR:
+Drop this into `.github/workflows/skill-issue.yml` to run all checks on every PR (with optional SARIF Code Scanning and single-file HTML dashboard output):
 
 ```yaml
-- uses: actions/setup-node@v4
+- uses: El37628/skill-issue@v3
   with:
-    node-version: 22
-- name: Audit skills, rules, and MCP configs
-  run: |
-    node skills/trust-issues/scripts/scan.mjs --skills-dir skills --diff --fail-on high --force
-    node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict --force
-    node skills/rules-diet/scripts/lint-rules.mjs --force
-    node skills/mcp-diet/scripts/audit.mjs --config .mcp.json --force
+    fail-on: high
+    strict: 'true'
+    sarif-file: skill-issue.sarif
+    html-file: skill-issue-report.html
+```
+
+## Unified CLI & HTML Dashboard
+
+The zero-dependency root `package.json` exposes `bin/cli.mjs` (`skill-issue`) to run all five skills together, emit merged SARIF 2.1.0, render a self-contained HTML5 scorecard, or run opt-in Streamable HTTP MCP probing (kept outside `skills/mcp-diet/` so the standalone skill remains 100% network-free):
+
+```bash
+# Run all enabled checks together
+node bin/cli.mjs check --skills-dir .agents/skills --strict
+
+# Export merged SARIF 2.1.0 + single-file HTML dashboard
+node bin/cli.mjs check --sarif report.sarif --html report.html
+
+# Opt-in Streamable HTTP MCP probe (localhost only unless --probe-remote is passed)
+node bin/cli.mjs mcp --config .mcp.json --probe-http
 ```
 
 ## Shared CLI Flags & Exit Codes

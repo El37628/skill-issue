@@ -9,6 +9,7 @@ import {
   RULES_VERSION,
   checkDeadReferences,
   detectDuplicateRuleFiles,
+  suggestClosestPaths,
   runRulesAudit,
   formatReport,
 } from '../skills/rules-diet/scripts/lint-rules.mjs';
@@ -113,5 +114,22 @@ describe('rules-diet', () => {
     const report = runRulesAudit({ root: REPO_ROOT, cachePath, force: true });
     assert.equal(report.exitCode, 0, formatReport(report));
     assert.equal(report.fileCount, 1);
+  });
+
+  it('suggests closest moved/typo paths on DEAD_FILE_REF and enforces --fail-on threshold', () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, 'src', 'core'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'core', 'runner.mjs'), 'export const ok = true;\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), 'Main entry is `src/runner.mjs` and `src/core/runer.mjs`.\n', 'utf8');
+
+    const direct = suggestClosestPaths('src/runner.mjs', ['src/core/runner.mjs', 'README.md']);
+    assert.deepEqual(direct, ['src/core/runner.mjs']);
+
+    const report = runRulesAudit({ root, force: true });
+    assert.equal(report.exitCode, 1);
+    assert.ok(report.findings.some((f) => f.rule === 'DEAD_FILE_REF' && f.message.includes('did you mean: src/core/runner.mjs?')));
+
+    assert.equal(runRulesAudit({ root, failOn: 'HIGH', force: true }).exitCode, 0);
+    assert.equal(runRulesAudit({ root, failOn: 'MEDIUM', force: true }).exitCode, 2);
   });
 });

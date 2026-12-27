@@ -379,4 +379,25 @@ describe('token-diet', () => {
     ];
     assert.equal(computePairwiseCollisions(ecoSkills).length, 0);
   });
+
+  it('discovers nested namespace skills one level deep (e.g., .system/<skill>)', () => {
+    const root = makeTempDir();
+    const nested = path.join(root, '.agents', 'skills', '.system', 'nested-tool');
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(
+      path.join(nested, 'SKILL.md'),
+      [
+        '---',
+        'name: nested-tool',
+        'description: Formats YAML files cleanly. Use ONLY when formatting YAML configs. Do NOT use when auditing security.',
+        '---',
+        '# Nested Tool',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const report = runLint({ root, strict: true, force: true });
+    assert.equal(report.exitCode, 0, formatReport(report));
+    assert.equal(report.totalSkills, 1);
+  });
 });

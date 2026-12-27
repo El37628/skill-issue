@@ -2,6 +2,20 @@
 
 All notable changes to `skill-issue` are documented in this file.
 
+## [3.0.0] — 2026-12-27
+
+### Added
+- **Unified Zero-Dependency CLI (`bin/cli.mjs` + root `package.json`)** — Runs all five skills together (`check`), delegates subcommands (`trust`, `tokens`, `rtfm`, `mcp`, `rules`), merges SARIF 2.1.0 runs, and supports `--fail-on <severity>`.
+- **Single-File HTML Dashboard (`bin/html-report.mjs`)** — Zero-dependency, dark/light responsive HTML5 audit report with KPI cards, Skills Trust Scorecard (`A–F`), and filterable findings table (XSS-escaped).
+- **Opt-in Streamable HTTP MCP Probe (`bin/http-probe.mjs`)** — Supports JSON and SSE `text/event-stream` responses with `Mcp-Session-Id` propagation; restricted to loopback by default unless `--probe-remote` is passed. Kept outside `skills/mcp-diet/` so the standalone skill remains 100% network-free.
+- **Reusable Composite GitHub Action (`action.yml`)** — Enables PR checks, merged SARIF output, and HTML report artifacts in 4 lines of workflow YAML.
+- **`rules-diet` v1.1.0** — Added `suggestClosestPaths` ("did you mean" hints on moved/typo `DEAD_FILE_REF` paths) and `--fail-on <severity>` CI gating.
+
+### Fixed (Real-World Field Audit Calibrations)
+- **`trust-issues` v2.2.0** — Unwraps nested namespace skill folders one level deep (e.g., `~/.codex/skills/.system/*`), adds `~/.gemini/skills` and `~/.gemini/antigravity/skills` to `--global`, aligns variable-argument Python `b64decode()` to `MEDIUM` (keeping hardcoded 40+ char literals `HIGH`), and collapses repeated `LOW` fence-escape `U+200B` findings into one summary line per file.
+- **`token-diet` v2.1.0** — Discovers nested namespace skill folders one level deep and includes `~/.gemini/skills` and `~/.gemini/antigravity/skills` in `--global`.
+- **`mcp-diet` v1.2.0** — Treats empty 0-byte MCP config JSON files as clean (0 servers) instead of throwing `CONFIG_PARSE_ERROR`.
+
 ## [2.1.0] — 2026-12-27
 
 ### Added

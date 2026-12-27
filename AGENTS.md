@@ -8,6 +8,8 @@
 - **`mcp-diet`** — Offline/opt-in-probe MCP server config & tool-schema auditor.
 - **`rules-diet`** — Repository instruction & rule-file auditor (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.cursor/rules`).
 
+Optional repo-level entrypoints (`bin/cli.mjs`, `action.yml`, and zero-dependency root `package.json`) orchestrate all five skills together with merged SARIF 2.1.0, Streamable HTTP probing (`bin/http-probe.mjs`), and a single-file HTML dashboard (`bin/html-report.mjs`). None of the five `skills/<name>/` directories may ever import from `bin/` or from sibling skills.
+
 ## Environment & Runtime Rules
 - **Primary Dev OS:** Windows Native (PowerShell). Every script must run identically on Windows Native and WSL2/Linux.
 - **Runtime:** Node.js `22+` LTS using native ESM (`.mjs`) and built-in modules only (`node:fs`, `node:path`, `node:crypto`, `node:child_process`, `node:test`, `node:assert`).
@@ -25,6 +27,9 @@ node skills/token-diet/scripts/lint.mjs --help
 node skills/rtfm/scripts/check.mjs --help
 node skills/mcp-diet/scripts/audit.mjs --help
 node skills/rules-diet/scripts/lint-rules.mjs --help
+
+# Run unified orchestrator (merged SARIF 2.1.0 + HTML dashboard)
+node bin/cli.mjs check --help
 ```
 
 ## Non-Negotiable Engineering Invariants

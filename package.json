@@ -1,0 +1,11 @@
+{
+  "name": "skill-issue",
+  "version": "3.0.0",
+  "description": "Zero-dependency Agent Skills security, token-budget, MCP, rules, and dependency-drift toolkit",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "bin": { "skill-issue": "./bin/cli.mjs" },
+  "scripts": { "test": "node --test" },
+  "keywords": ["agent-skills", "mcp", "security", "sarif", "claude-code", "cursor", "codex", "antigravity"]
+}

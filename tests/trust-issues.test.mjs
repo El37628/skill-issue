@@ -608,4 +608,42 @@ describe('trust-issues', () => {
     assert.equal(runScan({ root: medRoot, failOn: 'MEDIUM', force: true }).exitCode, 2);
     assert.equal(runScan({ root: medRoot, failOn: 'LOW', force: true }).exitCode, 2);
   });
+
+  it('unwraps nested .system skills, downgrades variable Python b64decode to MEDIUM, and collapses fence-escape ZWSP', () => {
+    const root = makeTempDir();
+    const nestedSkill = path.join(root, '.agents', 'skills', '.system', 'image-helper');
+    fs.mkdirSync(path.join(nestedSkill, 'scripts'), { recursive: true });
+    fs.writeFileSync(
+      path.join(nestedSkill, 'SKILL.md'),
+      [
+        '---',
+        'name: image-helper',
+        'description: Helper with repeated fence escapes.',
+        '---',
+        '\u200B```py',
+        'x = 1',
+        '\u200B```',
+        '\u200B```py',
+        'y = 2',
+        '\u200B```',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(nestedSkill, 'scripts', 'dec.py'),
+      'import base64\nraw = base64.b64decode(image_b64)\n',
+      'utf8'
+    );
+
+    const report = runScan({ root, force: true });
+    assert.equal(report.totalSkills, 1);
+    assert.equal(report.flagged[0].name, 'image-helper');
+    assert.equal(report.exitCode, 1, formatReport(report));
+    const findings = report.flagged[0].findings;
+    assert.ok(findings.some((f) => f.rule === 'OBFUSCATION_BLOB' && f.severity === 'MEDIUM'));
+    assert.ok(!findings.some((f) => f.rule === 'OBFUSCATION_BLOB' && f.severity === 'HIGH'));
+    const zwFindings = findings.filter((f) => f.rule === 'ZERO_WIDTH_UNICODE' && f.severity === 'LOW');
+    assert.equal(zwFindings.length, 1);
+    assert.match(zwFindings[0].message, /4 occurrences/);
+  });
 });

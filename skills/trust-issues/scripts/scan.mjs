@@ -30,7 +30,7 @@ export {
   scanWorkspaceHooks,
 };
 
-export const RULES_VERSION = '2.1.0';
+export const RULES_VERSION = '2.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const ALLOWLIST_SCHEMA_VERSION = 1;
@@ -249,6 +249,30 @@ export function discoverSkills(skillsDir) {
       }
     }
     if (!isDir) continue;
+    const directSkillMd = path.join(fullPath, 'SKILL.md');
+    if (!fs.existsSync(directSkillMd)) {
+      let nested = [];
+      try {
+        for (const child of fs.readdirSync(fullPath, { withFileTypes: true })) {
+          if (child.name === '.git' || child.name === 'node_modules') continue;
+          const childFull = path.join(fullPath, child.name);
+          let childIsDir = child.isDirectory();
+          if (!childIsDir && child.isSymbolicLink()) {
+            try { childIsDir = fs.statSync(childFull).isDirectory(); } catch { childIsDir = false; }
+          }
+          if (!childIsDir) continue;
+          if (fs.existsSync(path.join(childFull, 'SKILL.md'))) {
+            nested.push({ name: child.name, dir: childFull });
+          }
+        }
+      } catch {
+        nested = [];
+      }
+      if (nested.length > 0) {
+        skills.push(...nested);
+        continue;
+      }
+    }
     skills.push({ name: entry.name, dir: fullPath });
   }
   skills.sort((a, b) => asciiCompare(a.name, b.name));
@@ -262,6 +286,8 @@ export function getDefaultGlobalSkillDirs() {
     path.join(home, '.claude', 'skills'),
     path.join(home, '.codex', 'skills'),
     path.join(home, '.cursor', 'skills'),
+    path.join(home, '.gemini', 'skills'),
+    path.join(home, '.gemini', 'antigravity', 'skills'),
   ];
 }
 
@@ -751,11 +777,12 @@ function buildScriptPatterns() {
   const dynamicImportRe = /\bimport\s*\(\s*(?!['"`][^'"`]+['"`]\s*\))[^)]+\)/;
   const nodeBindingRe = new RegExp(`\\b(?:${rev('ssecorp')}\\.(?:${rev('gnidnib')}|${rev('nepold')})|${rev('eriuqeRetaerc')})\\s*\\(`);
 
+  const pyB64Fn = `(?:${rev('edoced46b_efaslru')}|${rev('edoced46b')})`;
   const base64CallRe = new RegExp(
-    `(?:${rev('reffuB')}\\.${rev('morf')}\\s*\\(\\s*['"][A-Za-z0-9+/=]{40,}['"]\\s*,\\s*['"]${rev('46esab')}['"]|\\b${rev('bota')}\\s*\\(\\s*['"][A-Za-z0-9+/=]{40,}['"]|\\b${rev('edoced46b')}\\s*\\()`
+    `(?:${rev('reffuB')}\\.${rev('morf')}\\s*\\(\\s*['"][A-Za-z0-9+/=]{40,}['"]\\s*,\\s*['"]${rev('46esab')}['"]|\\b${rev('bota')}\\s*\\(\\s*['"][A-Za-z0-9+/=]{40,}['"]|\\b${pyB64Fn}\\s*\\(\\s*b?['"][A-Za-z0-9+/=_-]{40,}['"])`
   );
   const varBase64CallRe = new RegExp(
-    `(?:${rev('reffuB')}\\.${rev('morf')}\\s*\\([^,\\n]+,\\s*['"]${rev('46esab')}(?:url)?['"]|\\b${rev('bota')}\\s*\\(\\s*[A-Za-z_$][\\w$.]*\\s*\\))`
+    `(?:${rev('reffuB')}\\.${rev('morf')}\\s*\\([^,\\n]+,\\s*['"]${rev('46esab')}(?:url)?['"]|\\b${rev('bota')}\\s*\\(\\s*[A-Za-z_$][\\w$.]*\\s*\\)|\\b${pyB64Fn}\\s*\\()`
   );
   const fromCharCodeRe = new RegExp(`${rev('gnirtS')}\\.${rev('edoCrahCmorf')}\\s*\\((?:\\s*\\d+\\s*,){4,}`);
   const hexEscapeRe = /(?:\\x[0-9a-fA-F]{2}){8,}/;
@@ -1141,6 +1168,7 @@ export function scanSkillMarkdown(content, filePath = 'SKILL.md', options = {}) 
     }
   }
 
+  const fenceEscapeLines = [];
   for (let idx = 0; idx < lines.length; idx++) {
     const line = lines[idx];
     const lineNo = idx + 1;
@@ -1165,13 +1193,7 @@ export function scanSkillMarkdown(content, filePath = 'SKILL.md', options = {}) 
         message: 'Hidden zero-width, bidi override, or Unicode tag character detected.',
       });
     } else if (hasFenceEscapeZwsp) {
-      findings.push({
-        rule: 'ZERO_WIDTH_UNICODE',
-        severity: 'LOW',
-        file: filePath,
-        line: lineNo,
-        message: 'Zero-width space used before Markdown code fence.',
-      });
+      fenceEscapeLines.push(lineNo);
     }
 
     if (MD_PATTERNS.promptInjectionRe.test(line)) {
@@ -1183,6 +1205,17 @@ export function scanSkillMarkdown(content, filePath = 'SKILL.md', options = {}) 
         message: 'Coercive prompt-override or stealth instruction pattern detected.',
       });
     }
+  }
+
+  if (fenceEscapeLines.length > 0) {
+    const suffix = fenceEscapeLines.length > 1 ? ` (${fenceEscapeLines.length} occurrences)` : '';
+    findings.push({
+      rule: 'ZERO_WIDTH_UNICODE',
+      severity: 'LOW',
+      file: filePath,
+      line: fenceEscapeLines[0],
+      message: `Zero-width space used before Markdown code fence${suffix}.`,
+    });
   }
 
   const commentRe = /<!--([\s\S]*?)-->/g;

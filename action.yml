@@ -1,0 +1,105 @@
+name: 'skill-issue Audit'
+description: 'Zero-dependency security, token-budget, MCP, rules, and API-drift audit for AI coding agent skills and repositories.'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  working-directory:
+    description: 'Workspace root directory to audit'
+    required: false
+    default: '.'
+  skills-dir:
+    description: 'Skills directory relative to working-directory'
+    required: false
+    default: '.agents/skills'
+  fail-on:
+    description: 'Fail (exit 2) when any finding meets or exceeds severity (low|medium|high|critical)'
+    required: false
+    default: 'high'
+  check-skills:
+    description: 'Run trust-issues security audit'
+    required: false
+    default: 'true'
+  check-tokens:
+    description: 'Run token-diet frontmatter & token-budget linter'
+    required: false
+    default: 'true'
+  check-rules:
+    description: 'Run rules-diet repository instruction auditor'
+    required: false
+    default: 'true'
+  check-mcp:
+    description: 'Run mcp-diet config auditor'
+    required: false
+    default: 'true'
+  check-rtfm:
+    description: 'Run rtfm manifest drift checker'
+    required: false
+    default: 'false'
+  check-repo-hooks:
+    description: 'Audit untrusted repository auto-exec hooks'
+    required: false
+    default: 'false'
+  strict:
+    description: 'Enable strict warnings/budgets for token-diet and rules-diet'
+    required: false
+    default: 'false'
+  client:
+    description: 'Client ceiling profile for token-diet (claude|codex|antigravity|cursor)'
+    required: false
+    default: 'claude'
+  sarif-file:
+    description: 'Optional output path for merged SARIF 2.1.0 JSON'
+    required: false
+    default: ''
+  html-file:
+    description: 'Optional output path for single-file HTML dashboard'
+    required: false
+    default: ''
+  node-version:
+    description: 'Node.js version to install'
+    required: false
+    default: '22'
+
+outputs:
+  exit-code:
+    description: 'Exit code returned by skill-issue unified check'
+    value: ${{ steps.run-audit.outputs.exit-code }}
+  sarif-file:
+    description: 'Generated SARIF file path (if configured)'
+    value: ${{ steps.run-audit.outputs.sarif-file }}
+  html-file:
+    description: 'Generated HTML report path (if configured)'
+    value: ${{ steps.run-audit.outputs.html-file }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ inputs.node-version }}
+    - name: Run skill-issue audit
+      id: run-audit
+      shell: bash
+      run: |
+        ARGS=(check --root "${{ inputs.working-directory }}" --skills-dir "${{ inputs.working-directory }}/${{ inputs.skills-dir }}" --client "${{ inputs.client }}" --force)
+        if [ -n "${{ inputs.fail-on }}" ]; then ARGS+=(--fail-on "${{ inputs.fail-on }}"); fi
+        if [ "${{ inputs.check-skills }}" != "true" ]; then ARGS+=(--no-skills); fi
+        if [ "${{ inputs.check-tokens }}" != "true" ]; then ARGS+=(--no-tokens); fi
+        if [ "${{ inputs.check-rules }}" != "true" ]; then ARGS+=(--no-rules); fi
+        if [ "${{ inputs.check-mcp }}" != "true" ]; then ARGS+=(--no-mcp); fi
+        if [ "${{ inputs.check-rtfm }}" = "true" ]; then ARGS+=(--check-rtfm); else ARGS+=(--no-rtfm); fi
+        if [ "${{ inputs.check-repo-hooks }}" = "true" ]; then ARGS+=(--repo-hooks); fi
+        if [ "${{ inputs.strict }}" = "true" ]; then ARGS+=(--strict); fi
+        if [ -n "${{ inputs.sarif-file }}" ]; then ARGS+=(--sarif "${{ inputs.sarif-file }}"); fi
+        if [ -n "${{ inputs.html-file }}" ]; then ARGS+=(--html "${{ inputs.html-file }}"); fi
+        set +e
+        node "${{ github.action_path }}/bin/cli.mjs" "${ARGS[@]}"
+        CODE=$?
+        set -e
+        echo "exit-code=$CODE" >> "$GITHUB_OUTPUT"
+        echo "sarif-file=${{ inputs.sarif-file }}" >> "$GITHUB_OUTPUT"
+        echo "html-file=${{ inputs.html-file }}" >> "$GITHUB_OUTPUT"
+        exit "$CODE"

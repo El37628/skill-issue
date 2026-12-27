@@ -13,7 +13,7 @@ import {
 
 export { CLIENT_PROFILES, planSkillDiet, runEvalSuite };
 
-export const RULES_VERSION = '2.0.0';
+export const RULES_VERSION = '2.1.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -907,9 +907,31 @@ function discoverSkillFiles(skillsDir) {
     const skillFile = path.join(dir, 'SKILL.md');
     if (fs.existsSync(skillFile)) {
       found.push({ folderName: entry.name, filePath: skillFile, relPath: `${entry.name}/SKILL.md` });
+    } else {
+      try {
+        for (const child of fs.readdirSync(dir, { withFileTypes: true })) {
+          if (child.name === '.git' || child.name === 'node_modules') continue;
+          const childDir = path.join(dir, child.name);
+          let childIsDir = child.isDirectory();
+          if (!childIsDir && child.isSymbolicLink()) {
+            try { childIsDir = fs.statSync(childDir).isDirectory(); } catch { childIsDir = false; }
+          }
+          if (!childIsDir) continue;
+          const childSkillFile = path.join(childDir, 'SKILL.md');
+          if (fs.existsSync(childSkillFile)) {
+            found.push({
+              folderName: child.name,
+              filePath: childSkillFile,
+              relPath: `${entry.name}/${child.name}/SKILL.md`,
+            });
+          }
+        }
+      } catch {
+        // Ignore unreadable nested directory.
+      }
     }
   }
-  found.sort((a, b) => asciiCompare(a.folderName, b.folderName));
+  found.sort((a, b) => asciiCompare(a.folderName, b.folderName) || asciiCompare(a.relPath, b.relPath));
   return found;
 }
 
@@ -920,6 +942,8 @@ export function getDefaultGlobalSkillDirs() {
     path.join(home, '.claude', 'skills'),
     path.join(home, '.codex', 'skills'),
     path.join(home, '.cursor', 'skills'),
+    path.join(home, '.gemini', 'skills'),
+    path.join(home, '.gemini', 'antigravity', 'skills'),
   ];
 }
 

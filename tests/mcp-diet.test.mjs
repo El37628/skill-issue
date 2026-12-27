@@ -231,4 +231,13 @@ describe('mcp-diet', () => {
     assert.equal(sarif.runs[0].tool.driver.name, 'mcp-diet');
     assert.ok(sarif.runs[0].results.length > 0);
   });
+
+  it('treats empty 0-byte MCP config JSON files as clean with zero servers', () => {
+    const root = makeTempDir();
+    fs.writeFileSync(path.join(root, '.mcp.json'), '', 'utf8');
+    const report = runAudit({ root, force: true });
+    assert.equal(report.exitCode, 0, formatReport(report));
+    assert.equal(report.serverCount, 0);
+    assert.equal(report.findings.length, 0);
+  });
 });

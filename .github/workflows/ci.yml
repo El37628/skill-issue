@@ -80,6 +80,25 @@ jobs:
         run: |
           node skills/rules-diet/scripts/lint-rules.mjs --force
           node skills/rules-diet/scripts/lint-rules.mjs
+      - name: Dogfood unified CLI (merged SARIF + HTML dashboard)
+        shell: bash
+        run: |
+          OUT_DIR="$(node -e "const os=require('node:os'),path=require('node:path');process.stdout.write(path.join(os.tmpdir(),'skill-issue-ci'));")"
+          node bin/cli.mjs check --skills-dir skills --strict --no-rtfm --sarif "$OUT_DIR/report.sarif" --html "$OUT_DIR/report.html" --cache "$OUT_DIR/cache.json" --force
+          node -e "
+            const fs = require('node:fs');
+            const sarif = JSON.parse(fs.readFileSync('$OUT_DIR/report.sarif', 'utf8'));
+            const html = fs.readFileSync('$OUT_DIR/report.html', 'utf8');
+            if (sarif.version !== '2.1.0' || sarif.runs.length !== 3) {
+              console.error('Unexpected merged SARIF:', sarif);
+              process.exit(1);
+            }
+            if (!html.includes('<!DOCTYPE html>') || !html.includes('Skills Trust Scorecard')) {
+              console.error('Unexpected HTML dashboard output.');
+              process.exit(1);
+            }
+            console.log('OK: unified CLI merged SARIF (3 runs) and HTML dashboard valid.');
+          "
       - name: Verify zero node_modules in repository
         run: |
           node -e "

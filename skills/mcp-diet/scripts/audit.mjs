@@ -16,7 +16,7 @@ export {
   probeStdioServer,
 };
 
-export const RULES_VERSION = '1.1.0';
+export const RULES_VERSION = '1.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const ALLOWLIST_SCHEMA_VERSION = 1;
@@ -249,6 +249,9 @@ export function parseMcpConfig(filePath) {
   }
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
+    if (raw.trim() === '') {
+      return { ok: true, servers: {}, raw, error: null };
+    }
     if (path.extname(filePath).toLowerCase() === '.toml') {
       const toml = parseCodexTomlMcp(raw, filePath);
       if (!toml.ok) return { ok: false, servers: {}, error: toml.error };

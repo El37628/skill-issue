@@ -13,6 +13,12 @@ skill-issue/
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── README.md
+├── action.yml                       # Reusable composite GitHub Action
+├── package.json                     # Zero-dep root manifest exposing bin/cli.mjs
+├── bin/
+│   ├── cli.mjs                      # Unified orchestrator, SARIF merger & subcommand router
+│   ├── html-report.mjs              # Single-file HTML5 dashboard generator (XSS-escaped)
+│   └── http-probe.mjs               # Opt-in Streamable HTTP MCP probe (outside skills/)
 ├── docs/
 │   ├── ARCHITECTURE.md
 │   └── IMPLEMENTATION_PLAN.md
@@ -66,13 +72,13 @@ Cache file location: `.agents/.skill-issue-cache.json` (configurable via `--cach
 {
   "schemaVersion": 1,
   "trustIssues": {
-    "rulesVersion": "2.1.0",
+    "rulesVersion": "2.2.0",
     "skills": {
       "golang-code-style": { "hash": "sha256...", "status": "clean", "capabilities": {}, "scannedAt": "2026-12-27T00:00:00Z" }
     }
   },
   "tokenDiet": {
-    "rulesVersion": "2.0.0",
+    "rulesVersion": "2.1.0",
     "combinedFrontmatterHash": "sha256..."
   },
   "rtfm": {
@@ -83,12 +89,12 @@ Cache file location: `.agents/.skill-issue-cache.json` (configurable via `--cach
     }
   },
   "mcpDiet": {
-    "rulesVersion": "1.1.0",
+    "rulesVersion": "1.2.0",
     "configs": { ".mcp.json": "sha256..." },
     "tools": { "server::tool": "sha256..." }
   },
   "rulesDiet": {
-    "rulesVersion": "1.0.0",
+    "rulesVersion": "1.1.0",
     "strict": false,
     "files": { "AGENTS.md": "sha256..." }
   }

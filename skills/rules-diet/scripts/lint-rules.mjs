@@ -17,7 +17,7 @@ export {
   scanRuleSecurity,
 };
 
-export const RULES_VERSION = '1.0.0';
+export const RULES_VERSION = '1.1.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const DEFAULT_MAX_FILE_TOKENS = 2000;
@@ -65,8 +65,9 @@ const HELP_TEXT = [
   '  --root <dir>       Workspace root directory (default: current directory)',
   '  --file <path>      Specific rule file to audit (repeatable)',
   '  --recursive        Also discover nested AGENTS.md/CLAUDE.md/GEMINI.md (max depth 4)',
-  '  --strict           Use tighter token and line-count budgets',
-  '  --cache <path>     Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
+  '  --strict             Use tighter token and line-count budgets',
+  '  --fail-on <severity> Exit 2 if findings meet or exceed severity (low|medium|high|critical)',
+  '  --cache <path>       Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
   '  --sarif            Emit SARIF 2.1.0 JSON for GitHub Code Scanning',
   '  --force            Bypass cache and re-audit all rule files',
   '  --json             Emit compact JSON output',
@@ -89,12 +90,21 @@ function readValueArg(argv, i, flag) {
   return next;
 }
 
+function normalizeFailOn(raw) {
+  const val = String(raw ?? '').trim().toUpperCase();
+  if (!['LOW', 'MEDIUM', 'HIGH', 'CRITICAL'].includes(val)) {
+    throw new Error(`Invalid --fail-on value "${raw}". Expected low, medium, high, or critical.`);
+  }
+  return val;
+}
+
 export function parseArgs(argv = process.argv.slice(2)) {
   const opts = {
     root: process.cwd(),
     files: [],
     recursive: false,
     strict: false,
+    failOn: null,
     cache: undefined,
     sarif: false,
     force: false,
@@ -110,6 +120,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     else if (arg === '--sarif') opts.sarif = true;
     else if (arg === '--force') opts.force = true;
     else if (arg === '--json') opts.json = true;
+    else if (arg === '--fail-on') { opts.failOn = normalizeFailOn(readValueArg(argv, i, '--fail-on')); i++; }
+    else if (arg.startsWith('--fail-on=')) opts.failOn = normalizeFailOn(arg.slice('--fail-on='.length));
     else if (arg === '--root') { opts.root = path.resolve(readValueArg(argv, i, '--root')); i++; }
     else if (arg.startsWith('--root=')) opts.root = path.resolve(arg.slice('--root='.length));
     else if (arg === '--file') { opts.files.push(path.resolve(readValueArg(argv, i, '--file'))); i++; }
@@ -124,6 +136,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     files: opts.files,
     recursive: opts.recursive,
     strict: opts.strict,
+    failOn: opts.failOn,
     cachePath: opts.cache ?? path.join(opts.root, '.agents', '.skill-issue-cache.json'),
     sarif: opts.sarif,
     force: opts.force,
@@ -249,12 +262,90 @@ function refExists(root, baseDir, refPath) {
   return fs.existsSync(fromRoot);
 }
 
-export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exists: false, scripts: new Set() }) {
+function collectWorkspaceFiles(root, maxFiles = 2000) {
+  const results = [];
+  const absRoot = path.resolve(root);
+  function walk(dir, depth) {
+    if (depth > 6 || results.length >= maxFiles) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= maxFiles) break;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (SKIP_DIRS.has(entry.name)) continue;
+        walk(full, depth + 1);
+      } else if (entry.isFile()) {
+        results.push(toPosix(path.relative(absRoot, full)));
+      }
+    }
+  }
+  walk(absRoot, 0);
+  results.sort(asciiCompare);
+  return results;
+}
+
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  let prev = new Array(n + 1);
+  let curr = new Array(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[n];
+}
+
+export function suggestClosestPaths(missingRef, workspaceFiles = [], limit = 2) {
+  const normMissing = toPosix(String(missingRef ?? '').replace(/^[./\\]+/, '').trim()).toLowerCase();
+  if (!normMissing || workspaceFiles.length === 0) return [];
+  const missingBase = path.posix.basename(normMissing);
+  const scored = [];
+
+  for (const cand of workspaceFiles) {
+    const normCand = cand.toLowerCase();
+    const candBase = path.posix.basename(normCand);
+    const exactBase = candBase === missingBase && missingBase.length >= 4;
+    const baseDist = levenshtein(missingBase, candBase);
+    const pathDist = levenshtein(normMissing, normCand);
+    const baseMax = Math.max(2, Math.floor(Math.max(missingBase.length, candBase.length) * 0.4));
+    const pathMax = Math.max(3, Math.floor(Math.max(normMissing.length, normCand.length) * 0.4));
+    if (exactBase || baseDist <= baseMax || pathDist <= pathMax) {
+      scored.push({ cand, exactBase: exactBase ? 0 : 1, baseDist, pathDist });
+    }
+  }
+
+  scored.sort((a, b) => a.exactBase - b.exactBase || a.pathDist - b.pathDist || a.baseDist - b.baseDist || asciiCompare(a.cand, b.cand));
+  return scored.slice(0, limit).map((s) => s.cand);
+}
+
+export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exists: false, scripts: new Set() }, options = {}) {
   const findings = [];
   const seen = new Set();
   const baseDir = path.dirname(path.resolve(root, relPath));
   const lines = String(content ?? '').split(/\r?\n/);
   let inFence = false;
+  let cachedWorkspaceFiles = options.workspaceFiles ?? null;
+
+  const getHint = (missingTarget) => {
+    if (cachedWorkspaceFiles === null) {
+      cachedWorkspaceFiles = collectWorkspaceFiles(root);
+    }
+    const suggestions = suggestClosestPaths(missingTarget, cachedWorkspaceFiles, 2);
+    return suggestions.length > 0 ? ` — did you mean: ${suggestions.join(', ')}?` : '';
+  };
 
   const pushUnique = (rule, lineNo, message, key) => {
     const dedupe = `${rule}:${lineNo}:${key}`;
@@ -280,7 +371,7 @@ export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exis
           const target = m[1];
           if (target.startsWith('-') || /[<>*{}$[\]]/.test(target) || target.includes('..')) continue;
           if (!refExists(root, baseDir, target)) {
-            pushUnique('DEAD_FILE_REF', lineNo, `Referenced script "${target}" does not exist in workspace.`, target);
+            pushUnique('DEAD_FILE_REF', lineNo, `Referenced script "${target}" does not exist in workspace${getHint(target)}`, target);
           }
         }
       }
@@ -294,7 +385,7 @@ export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exis
         const cleaned = rawTarget.replace(/#.*$/, '').replace(/\?.*$/, '');
         if (!cleaned || /[<>*{}$[\]]/.test(cleaned) || cleaned.includes('..')) continue;
         if (!refExists(root, baseDir, cleaned)) {
-          pushUnique('DEAD_FILE_REF', lineNo, `Broken Markdown link target "${rawTarget}".`, cleaned);
+          pushUnique('DEAD_FILE_REF', lineNo, `Broken Markdown link target "${rawTarget}"${getHint(cleaned)}`, cleaned);
         }
       }
 
@@ -305,7 +396,7 @@ export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exis
           if (tok.includes(' ') || !/\.[A-Za-z0-9]{1,8}$/.test(tok)) continue;
           if (isIgnorablePathToken(tok)) continue;
           if (!refExists(root, baseDir, tok)) {
-            pushUnique('DEAD_FILE_REF', lineNo, `Referenced path "${tok}" does not exist in workspace.`, tok);
+            pushUnique('DEAD_FILE_REF', lineNo, `Referenced path "${tok}" does not exist in workspace${getHint(tok)}`, tok);
           }
         }
       }
@@ -501,7 +592,12 @@ export function runRulesAudit(rawOptions = {}) {
   const hasMedLow = findings.some((f) => f.severity === 'MEDIUM' || f.severity === 'LOW');
   let exitCode = 0;
   let status = 'clean';
-  if (hasHigh) { exitCode = 2; status = 'error'; }
+  if (rawOptions.failOn) {
+    const threshold = SEVERITY_ORDER[normalizeFailOn(rawOptions.failOn)];
+    const exceeded = findings.some((f) => (SEVERITY_ORDER[f.severity] ?? 0) >= threshold);
+    if (exceeded) exitCode = 2;
+    status = hasHigh ? 'error' : (hasMedLow ? 'warn' : 'clean');
+  } else if (hasHigh) { exitCode = 2; status = 'error'; }
   else if (hasMedLow) { exitCode = 1; status = 'warn'; }
 
   cache.schemaVersion = CACHE_SCHEMA_VERSION;
