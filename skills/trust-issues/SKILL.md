@@ -6,14 +6,15 @@ description: Audits locally installed agent skills offline for tampering, suspic
 
 # trust-issues
 
-Offline static auditor and tamper detector for installed agent skills. All inspection logic executes outside context inside `scripts/scan.mjs`, covering `SKILL.md`, supporting Markdown/text files (including `references/`), scripts, and `skills-lock.json` (v1 & v2).
+Offline static auditor and tamper detector for installed agent skills. All inspection logic executes outside context inside `scripts/scan.mjs`, covering `SKILL.md`, supporting Markdown/text files (including `references/`), scripts, lifecycle hooks, bundled MCP configs, and `skills-lock.json` (v1 & v2).
 
 ## Workflow
 
 1. Run the scanner first instead of reading installed skill files into context:
    - Workspace skills: `node <skill-dir>/scripts/scan.mjs`
-   - Global user skills: `node <skill-dir>/scripts/scan.mjs --global`
+   - Global user skills (multi-agent dirs): `node <skill-dir>/scripts/scan.mjs --global`
    - Custom directory: `node <skill-dir>/scripts/scan.mjs --skills-dir <path>`
+   - Hash-pin a reviewed non-critical skill: `node <skill-dir>/scripts/scan.mjs --ack <skill-name>`
    - Full rescan: add `--force`
    - Structured output: add `--json`
 2. If stdout starts with `OK:`, stop immediately and report the single-line summary. Do not open clean skills.

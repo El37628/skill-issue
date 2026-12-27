@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            node: 20
+          - os: ubuntu-latest
+            node: 22
+          - os: windows-latest
+            node: 22
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Run unit and fixture tests
+        run: node --test
+      - name: Dogfood trust-issues (fresh + cached)
+        shell: bash
+        run: |
+          node skills/trust-issues/scripts/scan.mjs --skills-dir skills --force
+          node skills/trust-issues/scripts/scan.mjs --skills-dir skills
+      - name: Dogfood token-diet --strict (fresh + cached)
+        shell: bash
+        run: |
+          node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict --force
+          node skills/token-diet/scripts/lint.mjs --skills-dir skills --strict
+      - name: Verify zero node_modules in repository
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const hits = [];
+            function walk(dir) {
+              for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (e.name === '.git') continue;
+                const p = path.join(dir, e.name);
+                if (e.isDirectory()) {
+                  if (e.name === 'node_modules') hits.push(p);
+                  else walk(p);
+                }
+              }
+            }
+            walk('.');
+            if (hits.length > 0) { console.error('Found node_modules:', hits); process.exit(1); }
+            console.log('OK: 0 node_modules directories found.');
+          "

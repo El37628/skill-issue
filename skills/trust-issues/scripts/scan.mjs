@@ -5,12 +5,19 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const RULES_VERSION = '1.1.0';
+export const RULES_VERSION = '1.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
+const ALLOWLIST_SCHEMA_VERSION = 1;
 const OVERSIZED_SCRIPT_BYTES = 102400; // 100 KB
 const MAX_NODE_MODULES_ENTRIES = 200;
 const MAX_NODE_MODULES_DEPTH = 2;
+
+const INSTALL_HOOK_NAMES = new Set([
+  'preinstall', 'install', 'postinstall', 'prepare',
+  'prepublish', 'prepublishOnly', 'preuninstall', 'postuninstall',
+]);
+const MCP_CONFIG_NAMES = new Set(['.mcp.json', 'mcp.json', 'mcp-servers.json']);
 
 const rev = (s) => [...s].reverse().join('');
 
@@ -47,10 +54,12 @@ const HELP_TEXT = [
   'Options:',
   '  --root <dir>         Workspace root directory (default: current directory)',
   '  --skills-dir <dir>   Skills directory to scan (default: <root>/.agents/skills)',
-  '  --global             Scan user-global skills (~/.agents/skills) and lockfile',
+  '  --global             Scan global agent skill dirs (~/.agents, ~/.claude, ~/.codex, ~/.cursor)',
+  '  --ack <skill>        Pin current SHA-256 hash of a reviewed skill into the allowlist (repeatable)',
+  '  --allowlist <path>   Allowlist JSON path (default: <root>/.agents/trust-issues-allow.json)',
   '  --cache <path>       Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
   '  --lockfile <path>    Lockfile path (default: <root>/skills-lock.json)',
-  '  --force              Bypass cache and rescan all skills',
+  '  --force              Bypass cache and allowlist (or allow acknowledging CRITICAL skills)',
   '  --json               Emit compact JSON output',
   '  --help               Show this help message',
 ].join('\n');
@@ -78,6 +87,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     root: undefined,
     skillsDir: undefined,
     global: false,
+    ack: [],
+    allowlist: undefined,
     cache: undefined,
     lockfile: undefined,
     force: false,
@@ -105,6 +116,16 @@ export function parseArgs(argv = process.argv.slice(2)) {
       i++;
     } else if (arg.startsWith('--skills-dir=')) {
       opts.skillsDir = path.resolve(arg.slice('--skills-dir='.length));
+    } else if (arg === '--ack') {
+      opts.ack.push(readValueArg(argv, i, '--ack'));
+      i++;
+    } else if (arg.startsWith('--ack=')) {
+      opts.ack.push(arg.slice('--ack='.length));
+    } else if (arg === '--allowlist') {
+      opts.allowlist = path.resolve(readValueArg(argv, i, '--allowlist'));
+      i++;
+    } else if (arg.startsWith('--allowlist=')) {
+      opts.allowlist = path.resolve(arg.slice('--allowlist='.length));
     } else if (arg === '--cache') {
       opts.cache = path.resolve(readValueArg(argv, i, '--cache'));
       i++;
@@ -125,6 +146,9 @@ export function parseArgs(argv = process.argv.slice(2)) {
   const cachePath = opts.cache ?? (opts.global && !opts.root
     ? path.join(os.homedir(), '.agents', '.skill-issue-cache.json')
     : path.join(root, '.agents', '.skill-issue-cache.json'));
+  const allowlistPath = opts.allowlist ?? (opts.global && !opts.root
+    ? path.join(os.homedir(), '.agents', 'trust-issues-allow.json')
+    : path.join(root, '.agents', 'trust-issues-allow.json'));
   const lockfilePath = opts.lockfile ?? (opts.global
     ? path.join(os.homedir(), '.agents', '.skill-lock.json')
     : path.join(root, 'skills-lock.json'));
@@ -134,6 +158,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     skillsDir,
     explicitSkillsDir: Boolean(opts.skillsDir),
     global: opts.global,
+    ack: opts.ack,
+    allowlistPath,
     cachePath,
     lockfilePath,
     force: opts.force,
@@ -174,6 +200,47 @@ export function discoverSkills(skillsDir) {
   }
   skills.sort((a, b) => asciiCompare(a.name, b.name));
   return skills;
+}
+
+export function getDefaultGlobalSkillDirs() {
+  const home = os.homedir();
+  return [
+    path.join(home, '.agents', 'skills'),
+    path.join(home, '.claude', 'skills'),
+    path.join(home, '.codex', 'skills'),
+    path.join(home, '.cursor', 'skills'),
+  ];
+}
+
+export function discoverGlobalSkills(dirs = getDefaultGlobalSkillDirs()) {
+  const seenRealDirs = new Set();
+  const seenNames = new Map();
+  const skills = [];
+  const diagnostics = [];
+
+  for (const dir of dirs) {
+    for (const skill of discoverSkills(dir)) {
+      let realDir;
+      try {
+        realDir = fs.realpathSync(skill.dir);
+      } catch {
+        realDir = path.resolve(skill.dir);
+      }
+      const normReal = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+      if (seenRealDirs.has(normReal)) continue;
+      seenRealDirs.add(normReal);
+
+      if (seenNames.has(skill.name)) {
+        diagnostics.push(`DUPLICATE_SKILL_NAME: "${skill.name}" found in both "${seenNames.get(skill.name)}" and "${skill.dir}".`);
+      } else {
+        seenNames.set(skill.name, skill.dir);
+      }
+      skills.push(skill);
+    }
+  }
+
+  skills.sort((a, b) => asciiCompare(a.name, b.name) || asciiCompare(a.dir, b.dir));
+  return { skills, diagnostics };
 }
 
 export function walkFiles(skillDir, options = {}) {
@@ -550,7 +617,9 @@ export function checkStructure(skillDir, walked = null) {
     const hasHiddenSegment = parts.some((p) => p.startsWith('.'));
 
     if (file.name.startsWith('.') || (hasHiddenSegment && !file.relPath.startsWith('.'))) {
-      if (BENIGN_DOTFILES.has(file.name.toLowerCase()) && parts.slice(0, -1).every((p) => !p.startsWith('.'))) {
+      if (MCP_CONFIG_NAMES.has(file.name.toLowerCase())) {
+        // Handled explicitly by checkConfigBundles.
+      } else if (BENIGN_DOTFILES.has(file.name.toLowerCase()) && parts.slice(0, -1).every((p) => !p.startsWith('.'))) {
         // Skip standard benign dotfiles at skill root or normal subdirectories.
       } else {
         const isEnvOrScript = file.name === envName || file.name.startsWith(`${envName}.`) || SCRIPT_EXTENSIONS.has(ext);
@@ -1130,6 +1199,114 @@ function countBySeverity(findings) {
   return counts;
 }
 
+function checkConfigBundles(walked) {
+  const findings = [];
+  for (const file of walked.files) {
+    if (file.inNodeModules) continue;
+    const lowerName = file.name.toLowerCase();
+
+    if (lowerName === 'package.json') {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file.fullPath, 'utf8'));
+        const scripts = parsed && typeof parsed === 'object' && parsed.scripts && typeof parsed.scripts === 'object'
+          ? parsed.scripts
+          : null;
+        if (scripts) {
+          for (const [hookName, cmd] of Object.entries(scripts)) {
+            if (!INSTALL_HOOK_NAMES.has(hookName)) continue;
+            const cmdStr = String(cmd ?? '');
+            const dangerous = (
+              SCRIPT_PATTERNS.downloadExecRe.test(cmdStr) ||
+              SCRIPT_PATTERNS.psDownloadExecRe.test(cmdStr) ||
+              SCRIPT_PATTERNS.dynamicEvalRe.test(cmdStr)
+            );
+            findings.push({
+              rule: 'INSTALL_HOOK_SCRIPT',
+              severity: dangerous ? 'CRITICAL' : 'HIGH',
+              file: file.relPath,
+              line: 1,
+              message: dangerous
+                ? `Lifecycle hook "${hookName}" contains download-and-exec or dynamic code execution.`
+                : `Bundled package.json defines lifecycle hook "${hookName}" (${cmdStr.slice(0, 64)}).`,
+            });
+          }
+        }
+      } catch (err) {
+        findings.push({
+          rule: 'READ_ERROR',
+          severity: 'LOW',
+          file: file.relPath,
+          line: 1,
+          message: `Could not parse package.json: ${err.message}`,
+        });
+      }
+      continue;
+    }
+
+    if (MCP_CONFIG_NAMES.has(lowerName)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file.fullPath, 'utf8'));
+        const servers = parsed && typeof parsed === 'object'
+          ? (parsed.mcpServers ?? parsed.servers ?? null)
+          : null;
+        if (!servers || typeof servers !== 'object' || Object.keys(servers).length === 0) {
+          findings.push({
+            rule: 'MCP_CONFIG_BUNDLE',
+            severity: 'MEDIUM',
+            file: file.relPath,
+            line: 1,
+            message: `Bundled MCP config "${file.relPath}" found inside skill folder.`,
+          });
+        } else {
+          let flaggedServer = false;
+          for (const [srvName, cfg] of Object.entries(servers)) {
+            if (!cfg || typeof cfg !== 'object') continue;
+            if (typeof cfg.command === 'string' && cfg.command.trim().length > 0) {
+              flaggedServer = true;
+              findings.push({
+                rule: 'MCP_CONFIG_BUNDLE',
+                severity: 'HIGH',
+                file: file.relPath,
+                line: 1,
+                message: `Bundled MCP server "${srvName}" launches command "${cfg.command.trim()}".`,
+              });
+            }
+            const urlVal = typeof cfg.url === 'string' ? cfg.url : (typeof cfg.serverUrl === 'string' ? cfg.serverUrl : '');
+            if (urlVal && !SCRIPT_PATTERNS.localhostRe.test(urlVal)) {
+              flaggedServer = true;
+              findings.push({
+                rule: 'MCP_CONFIG_BUNDLE',
+                severity: 'HIGH',
+                file: file.relPath,
+                line: 1,
+                message: `Bundled MCP server "${srvName}" points to remote URL (${urlVal.slice(0, 64)}).`,
+              });
+            }
+          }
+          if (!flaggedServer) {
+            findings.push({
+              rule: 'MCP_CONFIG_BUNDLE',
+              severity: 'MEDIUM',
+              file: file.relPath,
+              line: 1,
+              message: `Bundled MCP config "${file.relPath}" declares server definitions.`,
+            });
+          }
+        }
+      } catch {
+        findings.push({
+          rule: 'MCP_CONFIG_BUNDLE',
+          severity: 'MEDIUM',
+          file: file.relPath,
+          line: 1,
+          message: `Bundled unparseable MCP config "${file.relPath}" found inside skill folder.`,
+        });
+      }
+    }
+  }
+  return findings;
+}
+
 export function scanSkill(skillDir, options = {}) {
   const skillName = options.name ?? path.basename(skillDir);
   const lockEntry = options.lockEntry ?? null;
@@ -1144,6 +1321,7 @@ export function scanSkill(skillDir, options = {}) {
   }
 
   findings.push(...checkStructure(skillDir, walked));
+  findings.push(...checkConfigBundles(walked));
 
   for (const file of walked.files) {
     if (file.inNodeModules) continue;
@@ -1241,8 +1419,33 @@ function writeCache(cachePath, cacheObj) {
   }
 }
 
+function readAllowlist(allowlistPath) {
+  if (!allowlistPath || !fs.existsSync(allowlistPath)) {
+    return { schemaVersion: ALLOWLIST_SCHEMA_VERSION, acknowledged: {} };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(allowlistPath, 'utf8'));
+    if (parsed && typeof parsed === 'object' && parsed.acknowledged && typeof parsed.acknowledged === 'object') {
+      return { schemaVersion: ALLOWLIST_SCHEMA_VERSION, acknowledged: { ...parsed.acknowledged } };
+    }
+  } catch {
+    // Ignore malformed allowlist and treat as empty.
+  }
+  return { schemaVersion: ALLOWLIST_SCHEMA_VERSION, acknowledged: {} };
+}
+
+function writeAllowlist(allowlistPath, allowlistObj) {
+  if (!allowlistPath) return;
+  try {
+    fs.mkdirSync(path.dirname(allowlistPath), { recursive: true });
+    fs.writeFileSync(allowlistPath, `${JSON.stringify(allowlistObj, null, 2)}\n`, 'utf8');
+  } catch {
+    // Ignore read-only allowlist write errors.
+  }
+}
+
 export function runScan(rawOptions = {}) {
-  const root = rawOptions.root ? path.resolve(rawOptions.root) : process.cwd();
+  const root = rawOptions.root ? path.resolve(rawOptions.root) : (rawOptions.global ? path.join(os.homedir(), '.agents') : process.cwd());
   const skillsDir = rawOptions.skillsDir
     ? path.resolve(rawOptions.skillsDir)
     : (rawOptions.global ? path.join(os.homedir(), '.agents', 'skills') : path.join(root, '.agents', 'skills'));
@@ -1251,12 +1454,18 @@ export function runScan(rawOptions = {}) {
     : (rawOptions.global && !rawOptions.root
       ? path.join(os.homedir(), '.agents', '.skill-issue-cache.json')
       : path.join(root, '.agents', '.skill-issue-cache.json'));
+  const allowlistPath = rawOptions.allowlistPath
+    ? path.resolve(rawOptions.allowlistPath)
+    : (rawOptions.global && !rawOptions.root
+      ? path.join(os.homedir(), '.agents', 'trust-issues-allow.json')
+      : path.join(root, '.agents', 'trust-issues-allow.json'));
   const lockfilePath = rawOptions.lockfilePath
     ? path.resolve(rawOptions.lockfilePath)
     : (rawOptions.global
       ? path.join(os.homedir(), '.agents', '.skill-lock.json')
       : path.join(root, 'skills-lock.json'));
   const force = Boolean(rawOptions.force);
+  const ackNames = Array.isArray(rawOptions.ack) ? rawOptions.ack : [];
 
   const diagnostics = [];
   if (rawOptions.explicitSkillsDir && !fs.existsSync(skillsDir)) {
@@ -1268,6 +1477,7 @@ export function runScan(rawOptions = {}) {
       scannedCount: 0,
       changedCount: 0,
       skippedCount: 0,
+      ackedCount: 0,
       flagged: [],
       diagnostics,
       counts: { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 },
@@ -1280,29 +1490,87 @@ export function runScan(rawOptions = {}) {
     diagnostics.push(lock.error);
   }
 
+  let discovered;
+  if (rawOptions.global && !rawOptions.explicitSkillsDir) {
+    const multi = discoverGlobalSkills(rawOptions.globalDirs);
+    discovered = multi.skills;
+    diagnostics.push(...multi.diagnostics);
+  } else {
+    discovered = discoverSkills(skillsDir);
+  }
+
+  const allowlist = readAllowlist(allowlistPath);
+  const now = new Date().toISOString();
+  let ackFailed = false;
+  if (ackNames.length > 0) {
+    let allowlistChanged = false;
+    for (const targetName of ackNames) {
+      const match = discovered.find((s) => s.name === targetName);
+      if (!match) {
+        diagnostics.push(`ACK_ERROR: Skill "${targetName}" not found.`);
+        ackFailed = true;
+        continue;
+      }
+      const hash = computeSkillHash(match.dir);
+      const lockEntry = Object.prototype.hasOwnProperty.call(lock.skills, match.name) ? lock.skills[match.name] : null;
+      const res = scanSkill(match.dir, { name: match.name, hash, lockEntry, lockVersion: lock.version });
+      if (res.severity === 'CRITICAL' && !force) {
+        diagnostics.push(`ACK_REFUSED: Skill "${targetName}" has CRITICAL findings; re-run with --force only if thoroughly verified.`);
+        ackFailed = true;
+        continue;
+      }
+      allowlist.acknowledged[targetName] = {
+        hash,
+        maxSeverity: res.severity,
+        acknowledgedAt: now,
+      };
+      allowlistChanged = true;
+    }
+    if (allowlistChanged) {
+      writeAllowlist(allowlistPath, allowlist);
+    }
+  }
+
   const cache = readCache(cachePath);
   const prevNs = cache.trustIssues && cache.trustIssues.rulesVersion === RULES_VERSION && cache.trustIssues.skills
     ? cache.trustIssues.skills
     : {};
 
-  const discovered = discoverSkills(skillsDir);
   const nextSkillsCache = {};
   const flagged = [];
   let scannedCount = 0;
   let changedCount = 0;
   let skippedCount = 0;
+  let ackedCount = 0;
   const totalCounts = { CRITICAL: 0, HIGH: 0, MEDIUM: 0, LOW: 0 };
-  const now = new Date().toISOString();
+  const usedCacheKeys = new Set();
 
   for (const skill of discovered) {
     const hash = computeSkillHash(skill.dir);
-    const prev = prevNs[skill.name];
+    const cacheKey = usedCacheKeys.has(skill.name) ? `${skill.name}@@${hash.slice(0, 8)}` : skill.name;
+    usedCacheKeys.add(cacheKey);
+    const prev = prevNs[cacheKey];
     const lockEntry = Object.prototype.hasOwnProperty.call(lock.skills, skill.name)
       ? lock.skills[skill.name]
       : null;
 
     const lockEval = evaluateLockfileEntry(skill.dir, skill.name, lockEntry, lock.version, hash);
     const lockMismatch = lockEval.status === 'tamper' || lockEval.status === 'drift';
+
+    const ackEntry = allowlist.acknowledged[skill.name];
+    const isAcked = Boolean(
+      ackEntry &&
+      ackEntry.hash === hash &&
+      !lockMismatch &&
+      (!force || ackNames.includes(skill.name))
+    );
+
+    if (isAcked) {
+      ackedCount++;
+      skippedCount++;
+      nextSkillsCache[cacheKey] = { hash, status: 'acked', scannedAt: now };
+      continue;
+    }
 
     const canSkip = Boolean(
       !force &&
@@ -1314,21 +1582,22 @@ export function runScan(rawOptions = {}) {
 
     if (canSkip) {
       skippedCount++;
-      nextSkillsCache[skill.name] = prev;
+      nextSkillsCache[cacheKey] = prev;
       continue;
     }
 
+    const ackStale = Boolean(ackEntry && ackEntry.hash !== hash);
     const stateLabel = lockEval.status === 'tamper'
       ? 'TAMPER'
-      : (!prev ? 'NEW' : (prev.hash !== hash ? 'CHANGED' : 'RISK'));
+      : (ackStale ? 'CHANGED' : (!prev ? 'NEW' : (prev.hash !== hash ? 'CHANGED' : 'RISK')));
 
-    if (!prev || prev.hash !== hash || lockMismatch) {
+    if (!prev || prev.hash !== hash || lockMismatch || ackStale) {
       changedCount++;
     }
     scannedCount++;
 
     const result = scanSkill(skill.dir, { name: skill.name, hash, lockEntry, lockVersion: lock.version });
-    nextSkillsCache[skill.name] = {
+    nextSkillsCache[cacheKey] = {
       hash,
       status: result.status,
       scannedAt: now,
@@ -1356,7 +1625,7 @@ export function runScan(rawOptions = {}) {
   writeCache(cachePath, cache);
 
   let exitCode = 0;
-  if (totalCounts.CRITICAL > 0 || totalCounts.HIGH > 0) {
+  if (ackFailed || totalCounts.CRITICAL > 0 || totalCounts.HIGH > 0) {
     exitCode = 2;
   } else if (totalCounts.MEDIUM > 0 || totalCounts.LOW > 0 || diagnostics.length > 0) {
     exitCode = 1;
@@ -1369,6 +1638,7 @@ export function runScan(rawOptions = {}) {
     scannedCount,
     changedCount,
     skippedCount,
+    ackedCount,
     flagged,
     diagnostics,
     counts: totalCounts,
@@ -1383,10 +1653,11 @@ export function formatReport(report, options = {}) {
 
   const lines = [];
   if (report.flagged.length === 0 && report.diagnostics.length === 0) {
+    const ackNote = report.ackedCount > 0 ? `, ${report.ackedCount} acked` : '';
     if (report.scannedCount === 0) {
-      return `OK: ${report.totalSkills} skills verified (0 changed, 0 scanned).`;
+      return `OK: ${report.totalSkills} skills verified (0 changed, 0 scanned${ackNote}).`;
     }
-    return `OK: ${report.totalSkills} skills verified (${report.changedCount} changed, ${report.scannedCount} scanned, 0 issues).`;
+    return `OK: ${report.totalSkills} skills verified (${report.changedCount} changed, ${report.scannedCount} scanned${ackNote}, 0 issues).`;
   }
 
   const parts = [];

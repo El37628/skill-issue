@@ -6,9 +6,9 @@ A zero-dependency Agent Skills toolkit for AI coding agents (Antigravity, Codex,
 
 | Skill | Purpose | Script |
 |---|---|---|
-| **`trust-issues`** | Offline skill security auditor (scripts + `SKILL.md` + `references/*.md` + string-folding) & `skills-lock.json` (v1 & v2) tamper detector | `skills/trust-issues/scripts/scan.mjs` |
-| **`token-diet`** | `SKILL.md` YAML frontmatter validator, startup token-tax estimator, Jaccard + shadowing collision detector (`--global`, `--strict`) & `--test-prompt` dry-run router | `skills/token-diet/scripts/lint.mjs` |
-| **`rtfm`** | Live dependency & local API-drift detector across Node/TS (`.d.ts` + `@types` + hoisted `node_modules` + path aliases), Go (`go.mod` / optional `go doc`), Python (`.venv` + `.py` imports), and installed `SKILL.md` files | `skills/rtfm/scripts/check.mjs` |
+| **`trust-issues`** | Offline skill security auditor (scripts + `SKILL.md` + `references/*.md` + string-folding + install hooks/MCP configs), hash-pinned `--ack` allowlist, multi-agent `--global` & `skills-lock.json` (v1 & v2) tamper detector | `skills/trust-issues/scripts/scan.mjs` |
+| **`token-diet`** | `SKILL.md` YAML frontmatter validator, startup token-tax estimator with top-5 offenders (`--verbose`), Jaccard + shadowing collision detector (multi-agent `--global`, `--strict`) & `--test-prompt` dry-run router | `skills/token-diet/scripts/lint.mjs` |
+| **`rtfm`** | Live dependency & local API-drift detector across Node/TS (`.d.ts` + `@types` + hoisted `node_modules` + path aliases), Go (`go.mod` / optional `go doc`), Python (`.venv` + `.py` imports), Rust (`Cargo.toml` / `Cargo.lock` + `.rs` imports), and installed `SKILL.md` files with export hints | `skills/rtfm/scripts/check.mjs` |
 
 ## Install
 

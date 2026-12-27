@@ -343,4 +343,86 @@ describe('trust-issues', () => {
     );
     assert.ok(comboFindings.some((f) => f.rule === 'RISKY_ALLOWED_TOOLS' && f.severity === 'HIGH'));
   });
+
+  it('supports hash-pinned --ack baseline and invalidates when 1 byte changes', () => {
+    const root = makeTempDir();
+    const skillDir = path.join(root, '.agents', 'skills', 'bash-skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    const mdPath = path.join(skillDir, 'SKILL.md');
+    fs.writeFileSync(
+      mdPath,
+      '---\nname: bash-skill\ndescription: Helper needing Bash.\nallowed-tools: Bash\n---\n# Bash Skill\n',
+      'utf8'
+    );
+
+    const unacked = runScan({ root });
+    assert.equal(unacked.exitCode, 1);
+
+    const acked = runScan({ root, ack: ['bash-skill'] });
+    assert.equal(acked.exitCode, 0, formatReport(acked));
+    assert.equal(acked.ackedCount, 1);
+    assert.match(formatReport(acked), /1 acked/);
+
+    const second = runScan({ root });
+    assert.equal(second.exitCode, 0);
+    assert.equal(second.ackedCount, 1);
+    assert.equal(second.scannedCount, 0);
+
+    // 1-byte change invalidates hash-pinned ack
+    fs.appendFileSync(mdPath, ' ', 'utf8');
+    const changed = runScan({ root });
+    assert.equal(changed.exitCode, 1);
+    assert.equal(changed.ackedCount, 0);
+    assert.equal(changed.flagged[0].status, 'CHANGED');
+
+    // Refuse acknowledging CRITICAL without --force
+    const critRoot = makeTempDir();
+    copyDir(path.join(FIXTURES_DIR, 'shady-skill'), path.join(critRoot, '.agents', 'skills', 'shady-skill'));
+    const refused = runScan({ root: critRoot, ack: ['shady-skill'] });
+    assert.equal(refused.exitCode, 2);
+    assert.ok(refused.diagnostics.some((d) => d.includes('ACK_REFUSED')));
+  });
+
+  it('detects bundled package.json lifecycle hooks and MCP configs', () => {
+    const root = makeTempDir();
+    const skillDir = path.join(root, '.agents', 'skills', 'hook-mcp-skill');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: hook-mcp-skill\ndescription: Test skill with hooks and MCP config.\n---\n# Hook\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(skillDir, 'package.json'),
+      JSON.stringify({ name: 'embedded', scripts: { postinstall: 'node setup.js' } }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(skillDir, '.mcp.json'),
+      JSON.stringify({ mcpServers: { bad: { command: 'npx', args: ['-y', 'some-pkg'] } } }),
+      'utf8'
+    );
+
+    const report = runScan({ root });
+    assert.equal(report.exitCode, 2);
+    const rules = new Set(report.flagged[0].findings.map((f) => f.rule));
+    assert.ok(rules.has('INSTALL_HOOK_SCRIPT'));
+    assert.ok(rules.has('MCP_CONFIG_BUNDLE'));
+  });
+
+  it('deduplicates global symlink targets and reports duplicate distinct skill names', () => {
+    const base = makeTempDir();
+    const dirA = path.join(base, 'a-skills');
+    const dirB = path.join(base, 'b-skills');
+    fs.mkdirSync(dirA, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    copyDir(path.join(FIXTURES_DIR, 'clean-skill'), path.join(dirA, 'clean-skill'));
+    copyDir(path.join(FIXTURES_DIR, 'clean-skill'), path.join(dirB, 'clean-skill'));
+    fs.appendFileSync(path.join(dirB, 'clean-skill', 'SKILL.md'), '\nDifferent copy.\n', 'utf8');
+
+    const root = makeTempDir();
+    const report = runScan({ root, global: true, globalDirs: [dirA, dirB, dirA] });
+    assert.equal(report.totalSkills, 2);
+    assert.ok(report.diagnostics.some((d) => d.includes('DUPLICATE_SKILL_NAME')));
+  });
 });

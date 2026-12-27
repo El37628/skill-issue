@@ -1,7 +1,7 @@
 ---
 name: rtfm
 license: MIT
-description: Grounds coding work in actually installed library versions and local package exports by parsing project manifests, TypeScript declarations, go.mod, and Python virtualenvs. Use ONLY when upgrading dependencies, troubleshooting missing-export or import errors, or verifying library API drift after manifest changes. Do NOT use when reviewing security risks, checking lockfile hashes, or linting SKILL.md frontmatter and token budgets.
+description: Grounds coding work in actually installed library versions and local package exports by parsing project manifests, TypeScript declarations, go.mod, Cargo.toml/Cargo.lock, and Python virtualenvs. Use ONLY when upgrading dependencies, troubleshooting missing-export or import errors, or verifying library API drift after manifest changes. Do NOT use when reviewing security risks, checking lockfile hashes, or linting SKILL.md frontmatter and token budgets.
 ---
 
 # rtfm
@@ -12,7 +12,7 @@ Live dependency and local API-drift checker. Run `scripts/check.mjs` first to ob
 
 1. Run the inspector:
    - Workspace manifests: `node <skill-dir>/scripts/check.mjs`
-   - Check specific source files (`.js`/`.ts`/`.py`): `node <skill-dir>/scripts/check.mjs --file <path>`
+   - Check specific source files (`.js`/`.ts`/`.py`/`.rs`): `node <skill-dir>/scripts/check.mjs --file <path>`
    - Check installed guides against workspace versions: `node <skill-dir>/scripts/check.mjs --check-skills`
    - Skip read-only `go doc` calls: add `--no-go-doc`
    - Force refresh / JSON output: add `--force` or `--json`

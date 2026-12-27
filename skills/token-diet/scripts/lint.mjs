@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const RULES_VERSION = '1.1.0';
+export const RULES_VERSION = '1.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -18,6 +18,7 @@ const MAX_BODY_LINES = 500;
 const MAX_BODY_TOKENS = 4000;
 const MAX_STARTUP_CHARS = 12000;
 const MAX_STARTUP_TOKENS = 3000;
+const CLIENT_STARTUP_CEILING_CHARS = 15000;
 const COLLISION_THRESHOLD = 0.35;
 const SHADOW_CONTAINMENT_THRESHOLD = 0.75;
 const SHADOW_MIN_TERMS = 4;
@@ -43,8 +44,9 @@ const HELP_TEXT = [
   'Options:',
   '  --root <dir>             Workspace root directory (default: current directory)',
   '  --skills-dir <dir>       Skills directory to lint (default: <root>/.agents/skills)',
-  '  --global                 Lint user-global skills (~/.agents/skills)',
+  '  --global                 Lint global agent skill dirs (~/.agents, ~/.claude, ~/.codex, ~/.cursor)',
   '  --strict                 Emit per-skill warnings for missing negative boundaries',
+  '  --verbose                Always show top 5 startup metadata consumers',
   '  --path <file-or-dir>     Lint a single SKILL.md file or skill directory',
   '  --test-prompt <prompt>   Dry-run trigger scoring against installed skills',
   '  --cache <path>           Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
@@ -73,6 +75,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     skillsDir: undefined,
     global: false,
     strict: false,
+    verbose: false,
     targetPath: undefined,
     testPrompt: undefined,
     cache: undefined,
@@ -93,6 +96,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.global = true;
     } else if (arg === '--strict') {
       opts.strict = true;
+    } else if (arg === '--verbose' || arg === '-v') {
+      opts.verbose = true;
     } else if (arg === '--root') {
       opts.root = path.resolve(readValueArg(argv, i, '--root'));
       i++;
@@ -135,6 +140,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     explicitSkillsDir: Boolean(opts.skillsDir),
     global: opts.global,
     strict: opts.strict,
+    verbose: opts.verbose,
     targetPath: opts.targetPath,
     testPrompt: opts.testPrompt,
     cachePath,
@@ -909,6 +915,38 @@ function discoverSkillFiles(skillsDir) {
   return found;
 }
 
+export function getDefaultGlobalSkillDirs() {
+  const home = os.homedir();
+  return [
+    path.join(home, '.agents', 'skills'),
+    path.join(home, '.claude', 'skills'),
+    path.join(home, '.codex', 'skills'),
+    path.join(home, '.cursor', 'skills'),
+  ];
+}
+
+export function discoverGlobalSkillFiles(dirs = getDefaultGlobalSkillDirs()) {
+  const seenRealDirs = new Set();
+  const found = [];
+  for (const dir of dirs) {
+    for (const item of discoverSkillFiles(dir)) {
+      const skillDir = path.dirname(item.filePath);
+      let realDir;
+      try {
+        realDir = fs.realpathSync(skillDir);
+      } catch {
+        realDir = path.resolve(skillDir);
+      }
+      const normReal = process.platform === 'win32' ? realDir.toLowerCase() : realDir;
+      if (seenRealDirs.has(normReal)) continue;
+      seenRealDirs.add(normReal);
+      found.push({ ...item, sourceDir: skillDir });
+    }
+  }
+  found.sort((a, b) => asciiCompare(a.folderName, b.folderName) || asciiCompare(a.filePath, b.filePath));
+  return found;
+}
+
 function readCache(cachePath) {
   if (!cachePath || !fs.existsSync(cachePath)) {
     return { schemaVersion: CACHE_SCHEMA_VERSION };
@@ -946,6 +984,7 @@ export function runLint(rawOptions = {}) {
       : path.join(root, '.agents', '.skill-issue-cache.json'));
   const force = Boolean(rawOptions.force);
   const strict = Boolean(rawOptions.strict);
+  const verbose = Boolean(rawOptions.verbose);
   const testPrompt = rawOptions.testPrompt;
   const targetPath = rawOptions.targetPath ? path.resolve(rawOptions.targetPath) : undefined;
   const requireNegativeBoundary = strict || Boolean(targetPath);
@@ -961,7 +1000,7 @@ export function runLint(rawOptions = {}) {
         errors: [{ level: 'ERROR', rule: 'PATH_NOT_FOUND', file: targetPath, line: 1, message: `Target path not found: ${targetPath}` }],
         warnings: [],
         collisions: [],
-        tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, skills: [] },
+        tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, ceilingPercent: 0, topOffenders: [], skills: [] },
         promptResults: null,
         exitCode: 2,
       };
@@ -978,15 +1017,15 @@ export function runLint(rawOptions = {}) {
           errors: [{ level: 'ERROR', rule: 'MISSING_SKILL_MD', file: targetPath, line: 1, message: `No SKILL.md found in ${targetPath}` }],
           warnings: [],
           collisions: [],
-          tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, skills: [] },
+          tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, ceilingPercent: 0, topOffenders: [], skills: [] },
           promptResults: null,
           exitCode: 2,
         };
       }
-      skillFiles = [{ folderName: path.basename(targetPath), filePath: md, relPath: `${path.basename(targetPath)}/SKILL.md` }];
+      skillFiles = [{ folderName: path.basename(targetPath), filePath: md, relPath: `${path.basename(targetPath)}/SKILL.md`, sourceDir: targetPath }];
     } else {
       const parentName = path.basename(path.dirname(targetPath));
-      skillFiles = [{ folderName: parentName, filePath: targetPath, relPath: path.basename(targetPath) }];
+      skillFiles = [{ folderName: parentName, filePath: targetPath, relPath: path.basename(targetPath), sourceDir: path.dirname(targetPath) }];
     }
   } else {
     if (rawOptions.explicitSkillsDir && !fs.existsSync(skillsDir)) {
@@ -998,12 +1037,14 @@ export function runLint(rawOptions = {}) {
         errors: [{ level: 'ERROR', rule: 'PATH_NOT_FOUND', file: skillsDir, line: 1, message: `Skills directory not found: ${skillsDir}` }],
         warnings: [],
         collisions: [],
-        tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, skills: [] },
+        tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, ceilingPercent: 0, topOffenders: [], skills: [] },
         promptResults: null,
         exitCode: 2,
       };
     }
-    skillFiles = discoverSkillFiles(skillsDir);
+    skillFiles = rawOptions.global && !rawOptions.explicitSkillsDir
+      ? discoverGlobalSkillFiles(rawOptions.globalDirs)
+      : discoverSkillFiles(skillsDir).map((item) => ({ ...item, sourceDir: path.dirname(item.filePath) }));
   }
 
   const parsedEntries = [];
@@ -1040,11 +1081,12 @@ export function runLint(rawOptions = {}) {
       rawFrontmatter: parsed.rawFrontmatter,
       bodyLineCount: parsed.bodyLineCount,
       bodyCharCount: parsed.body.length,
+      sourceDir: item.sourceDir,
     });
   }
 
   const combinedHash = computeCombinedSkillsHash(parsedEntries);
-  const canUseCache = !targetPath && !testPrompt;
+  const canUseCache = !targetPath && !testPrompt && !verbose;
   const cache = canUseCache ? readCache(cachePath) : null;
   const prev = cache && cache.tokenDiet ? cache.tokenDiet : null;
 
@@ -1063,31 +1105,59 @@ export function runLint(rawOptions = {}) {
       scannedCount: 0,
       changedCount: 0,
       skipped: true,
+      verbose: false,
       missingNegativeBoundaryCount: 0,
       errors: [],
       warnings: [],
       collisions: [],
-      tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, skills: [] },
+      tokenTax: { totalMetadataChars: 0, totalMetadataTokens: 0, maxStartupChars: MAX_STARTUP_CHARS, maxStartupTokens: MAX_STARTUP_TOKENS, ceilingPercent: 0, topOffenders: [], skills: [] },
       promptResults: null,
       exitCode: 0,
     };
   }
 
-  const validated = parsedEntries.map((entry) => validateSkillSpec(entry, { requireNegativeBoundary }));
+  const validated = parsedEntries.map((entry) => ({
+    ...validateSkillSpec(entry, { requireNegativeBoundary }),
+    sourceDir: entry.sourceDir,
+  }));
   const missingNegativeBoundaryCount = validated.filter((s) => s.description && !s.hasNegativeBoundary).length;
   const errors = [];
   const warnings = [];
   let totalMetadataChars = 0;
   let totalMetadataTokens = 0;
 
+  const seenSkillNames = new Map();
   for (const s of validated) {
     totalMetadataChars += s.metadataChars;
     totalMetadataTokens += s.metadataTokens;
+    if (seenSkillNames.has(s.name)) {
+      warnings.push({
+        level: 'WARN',
+        rule: 'DUPLICATE_SKILL_NAME',
+        file: s.relPath,
+        line: 1,
+        message: `Duplicate skill name "${s.name}" found in both "${seenSkillNames.get(s.name)}" and "${s.sourceDir}".`,
+      });
+    } else {
+      seenSkillNames.set(s.name, s.sourceDir);
+    }
     for (const issue of s.issues) {
       if (issue.level === 'ERROR') errors.push(issue);
       else warnings.push(issue);
     }
   }
+
+  const skillStats = validated.map((s) => ({
+    name: s.name,
+    metadataChars: s.metadataChars,
+    metadataTokens: s.metadataTokens,
+    bodyLines: s.bodyLines,
+    bodyTokens: s.bodyTokens,
+  }));
+  const topOffenders = [...skillStats]
+    .sort((a, b) => b.metadataTokens - a.metadataTokens || b.metadataChars - a.metadataChars || asciiCompare(a.name, b.name))
+    .slice(0, 5);
+  const ceilingPercent = Math.round((totalMetadataChars / CLIENT_STARTUP_CEILING_CHARS) * 100);
 
   if (totalMetadataChars >= MAX_STARTUP_CHARS || totalMetadataTokens >= MAX_STARTUP_TOKENS) {
     warnings.push({
@@ -1095,7 +1165,7 @@ export function runLint(rawOptions = {}) {
       rule: 'STARTUP_TOKEN_BUDGET',
       file: skillsDir,
       line: 1,
-      message: `Combined startup metadata is ${totalMetadataChars} chars (~${totalMetadataTokens} tokens), approaching truncation threshold (${MAX_STARTUP_CHARS} chars / ${MAX_STARTUP_TOKENS} tokens).`,
+      message: `Combined startup metadata is ${totalMetadataChars} chars (~${totalMetadataTokens} tokens, ${ceilingPercent}% of ${CLIENT_STARTUP_CEILING_CHARS}-char ceiling), approaching truncation threshold (${MAX_STARTUP_CHARS} chars / ${MAX_STARTUP_TOKENS} tokens).`,
     });
   }
 
@@ -1143,6 +1213,7 @@ export function runLint(rawOptions = {}) {
     scannedCount: validated.length,
     changedCount: prev && prev.combinedFrontmatterHash === combinedHash ? 0 : validated.length,
     skipped: false,
+    verbose,
     missingNegativeBoundaryCount,
     errors,
     warnings,
@@ -1152,13 +1223,9 @@ export function runLint(rawOptions = {}) {
       totalMetadataTokens,
       maxStartupChars: MAX_STARTUP_CHARS,
       maxStartupTokens: MAX_STARTUP_TOKENS,
-      skills: validated.map((s) => ({
-        name: s.name,
-        metadataChars: s.metadataChars,
-        metadataTokens: s.metadataTokens,
-        bodyLines: s.bodyLines,
-        bodyTokens: s.bodyTokens,
-      })),
+      ceilingPercent,
+      topOffenders,
+      skills: skillStats,
     },
     promptResults,
     testPrompt: testPrompt ?? null,
@@ -1195,7 +1262,15 @@ export function formatReport(report, options = {}) {
     const negNote = report.missingNegativeBoundaryCount > 0
       ? ` (${report.missingNegativeBoundaryCount} without negative boundary; pass --strict to flag)`
       : '';
-    return `OK: ${report.totalSkills} skills verified (${report.changedCount} changed, ${report.scannedCount} scanned, 0 issues, ~${report.tokenTax.totalMetadataTokens} startup tokens).${negNote}`;
+    const okLine = `OK: ${report.totalSkills} skills verified (${report.changedCount} changed, ${report.scannedCount} scanned, 0 issues, ~${report.tokenTax.totalMetadataTokens} startup tokens).${negNote}`;
+    if (report.verbose && report.tokenTax.topOffenders && report.tokenTax.topOffenders.length > 0) {
+      const topLines = ['', 'Top startup metadata consumers:'];
+      for (const s of report.tokenTax.topOffenders) {
+        topLines.push(`- \`${s.name}\`: ~${s.metadataTokens} tokens (${s.metadataChars} chars)`);
+      }
+      return [okLine, ...topLines].join('\n');
+    }
+    return okLine;
   }
 
   lines.push(
@@ -1207,6 +1282,13 @@ export function formatReport(report, options = {}) {
   }
   for (const warn of report.warnings) {
     lines.push(`- WARN \`${warn.rule}\` (${warn.file}:${warn.line}): ${warn.message}`);
+  }
+  const hasBudgetWarn = report.warnings.some((w) => w.rule === 'STARTUP_TOKEN_BUDGET');
+  if ((hasBudgetWarn || report.verbose) && report.tokenTax.topOffenders && report.tokenTax.topOffenders.length > 0) {
+    lines.push('Top startup metadata consumers:');
+    for (const s of report.tokenTax.topOffenders) {
+      lines.push(`- \`${s.name}\`: ~${s.metadataTokens} tokens (${s.metadataChars} chars)`);
+    }
   }
   if (report.missingNegativeBoundaryCount > 0 && !report.warnings.some((w) => w.rule === 'MISSING_NEGATIVE_BOUNDARY')) {
     lines.push(`- INFO: ${report.missingNegativeBoundaryCount}/${report.totalSkills} skills omit explicit negative boundaries (use --strict or --path to audit).`);

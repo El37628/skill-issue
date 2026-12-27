@@ -12,10 +12,11 @@ Zero-dependency `SKILL.md` frontmatter validator, startup token-tax estimator, a
 
 1. Run the linter:
    - Workspace skills: `node <skill-dir>/scripts/lint.mjs`
-   - Global user skills: `node <skill-dir>/scripts/lint.mjs --global`
+   - Global user skills (multi-agent dirs): `node <skill-dir>/scripts/lint.mjs --global`
    - Custom directory: `node <skill-dir>/scripts/lint.mjs --skills-dir <path>`
    - Single skill: `node <skill-dir>/scripts/lint.mjs --path <skill-folder-or-SKILL.md>`
    - Strict negative-boundary warnings: add `--strict`
+   - Show top 5 startup token consumers: add `--verbose`
    - Dry-run routing: `node <skill-dir>/scripts/lint.mjs --test-prompt "<sample prompt>"`
    - Bypass cache / JSON output: add `--force` or `--json`
 2. If stdout starts with `OK:`, stop and report the single-line summary.

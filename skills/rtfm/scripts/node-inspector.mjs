@@ -1,0 +1,743 @@
+import fs from 'node:fs';
+import { builtinModules } from 'node:module';
+import path from 'node:path';
+
+export const JS_TS_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.mts', '.cts', '.tsx']);
+const NODE_BUILTINS = new Set(
+  builtinModules.flatMap((m) => (m.startsWith('node:') ? [m, m.slice(5)] : [m, `node:${m}`]))
+);
+
+function asciiCompare(a, b) {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
+}
+
+function escapeRegExp(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function lineNumberAt(text, index) {
+  let line = 1;
+  for (let i = 0; i < index; i++) {
+    if (text[i] === '\n') line++;
+  }
+  return line;
+}
+
+export function parsePackageJson(filePath) {
+  if (!fs.existsSync(filePath)) {
+    return { ok: false, exists: false, dependencies: {}, devDependencies: {}, peerDependencies: {}, error: null };
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        exists: true,
+        dependencies: {},
+        devDependencies: {},
+        peerDependencies: {},
+        error: `Malformed package.json at ${filePath}: root must be an object.`,
+      };
+    }
+    return {
+      ok: true,
+      exists: true,
+      name: typeof parsed.name === 'string' ? parsed.name : null,
+      version: typeof parsed.version === 'string' ? parsed.version : null,
+      dependencies: parsed.dependencies && typeof parsed.dependencies === 'object' ? parsed.dependencies : {},
+      devDependencies: parsed.devDependencies && typeof parsed.devDependencies === 'object' ? parsed.devDependencies : {},
+      peerDependencies: parsed.peerDependencies && typeof parsed.peerDependencies === 'object' ? parsed.peerDependencies : {},
+      raw: parsed,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      exists: true,
+      dependencies: {},
+      devDependencies: {},
+      peerDependencies: {},
+      error: `Failed to parse ${filePath}: ${err.message}`,
+    };
+  }
+}
+
+export function extractDeclaredMajor(rangeStr) {
+  const s = String(rangeStr ?? '').trim();
+  if (!s || s === '*' || s === 'latest' || /\|\||<|>|\s/.test(s)) return null;
+  if (/^(?:workspace:|file:|link:|git\+|https?:|github:|npm:)/i.test(s)) return null;
+  const m = s.match(/^[~^=v]?(\d+)(?:\.(?:\d+|x|\*)(?:\.(?:\d+|x|\*)(?:[-+].*)?)?)?$/i);
+  return m ? Number(m[1]) : null;
+}
+
+function stripJsonc(text) {
+  let out = '';
+  let i = 0;
+  let inString = false;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && next !== undefined) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === '"') inString = false;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
+export function loadPathAliases(root) {
+  const aliases = [];
+  for (const cfgName of ['tsconfig.json', 'jsconfig.json']) {
+    const cfgPath = path.join(root, cfgName);
+    if (!fs.existsSync(cfgPath)) continue;
+    try {
+      const parsed = JSON.parse(stripJsonc(fs.readFileSync(cfgPath, 'utf8')));
+      const pathsObj = parsed && parsed.compilerOptions && parsed.compilerOptions.paths;
+      if (pathsObj && typeof pathsObj === 'object') {
+        for (const key of Object.keys(pathsObj)) {
+          aliases.push(key);
+        }
+      }
+    } catch {
+      // Ignore malformed tsconfig/jsconfig safely.
+    }
+  }
+  const pkgPath = path.join(root, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    const pkg = parsePackageJson(pkgPath);
+    if (pkg.ok && pkg.raw.imports && typeof pkg.raw.imports === 'object') {
+      for (const key of Object.keys(pkg.raw.imports)) {
+        aliases.push(key);
+      }
+    }
+  }
+  return aliases;
+}
+
+function isAliasSpecifier(specifier, aliases = []) {
+  if (specifier.startsWith('#') || specifier.startsWith('~/') || specifier.startsWith('@/')) {
+    return true;
+  }
+  for (const pattern of aliases) {
+    if (pattern.includes('*')) {
+      const [prefix, suffix] = pattern.split('*');
+      if (specifier.startsWith(prefix) && specifier.endsWith(suffix)) return true;
+    } else if (specifier === pattern) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findNodeModulesRoot(startDir) {
+  let cur = path.resolve(startDir);
+  while (true) {
+    const nm = path.join(cur, 'node_modules');
+    if (fs.existsSync(nm) && fs.statSync(nm).isDirectory()) {
+      return nm;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+export function findPackageDir(startDir, pkgName) {
+  let cur = path.resolve(startDir);
+  const segs = pkgName.split('/');
+  while (true) {
+    const candidate = path.join(cur, 'node_modules', ...segs);
+    if (fs.existsSync(path.join(candidate, 'package.json'))) {
+      return candidate;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+function toTypesPkgName(pkgName) {
+  if (pkgName.startsWith('@')) {
+    return `@types/${pkgName.slice(1).replace('/', '__')}`;
+  }
+  return `@types/${pkgName}`;
+}
+
+export function isDtsFile(filePath) {
+  return Boolean(filePath && /\.d\.[mc]?ts$/i.test(filePath));
+}
+
+function resolveExportTarget(target, preferTypes = true) {
+  if (typeof target === 'string') return target;
+  if (Array.isArray(target)) {
+    for (const item of target) {
+      const resolved = resolveExportTarget(item, preferTypes);
+      if (resolved) return resolved;
+    }
+    return null;
+  }
+  if (target && typeof target === 'object') {
+    if (preferTypes) {
+      if (typeof target.types === 'string') return target.types;
+      for (const key of ['import', 'default', 'require', 'module', 'browser']) {
+        if (key in target && target[key] && typeof target[key] === 'object' && typeof target[key].types === 'string') {
+          return target[key].types;
+        }
+      }
+    }
+    for (const key of ['import', 'module', 'default', 'require']) {
+      if (key in target) {
+        const resolved = resolveExportTarget(target[key], preferTypes);
+        if (resolved) return resolved;
+      }
+    }
+  }
+  return null;
+}
+
+export function extractExportSubpaths(exportsField) {
+  if (!exportsField) return null;
+  if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+    return new Map([['.', exportsField]]);
+  }
+  if (typeof exportsField !== 'object') return null;
+  const keys = Object.keys(exportsField);
+  if (keys.length === 0) return new Map();
+  if (!keys.some((k) => k.startsWith('.'))) {
+    return new Map([['.', exportsField]]);
+  }
+  const map = new Map();
+  for (const key of keys) {
+    map.set(key, exportsField[key]);
+  }
+  return map;
+}
+
+export function matchSubpathExport(exportsMap, subpath) {
+  if (!exportsMap) return { matched: true, key: null, target: null };
+  if (exportsMap.has(subpath)) {
+    return { matched: true, key: subpath, target: exportsMap.get(subpath) };
+  }
+  for (const [pattern, target] of exportsMap.entries()) {
+    if (!pattern.includes('*')) continue;
+    const [prefix, suffix] = pattern.split('*');
+    if (subpath.startsWith(prefix) && subpath.endsWith(suffix) && subpath.length >= prefix.length + suffix.length) {
+      const wildcard = subpath.slice(prefix.length, subpath.length - suffix.length);
+      return { matched: true, key: pattern, target, wildcard };
+    }
+  }
+  return { matched: false, key: null, target: null };
+}
+
+function resolveCandidateFile(basePath, extensions = ['.d.ts', '.d.mts', '.d.cts', '.ts', '.js', '.mjs', '.cjs']) {
+  if (fs.existsSync(basePath) && fs.statSync(basePath).isFile()) {
+    return basePath;
+  }
+  for (const ext of extensions) {
+    const withExt = `${basePath}${ext}`;
+    if (fs.existsSync(withExt) && fs.statSync(withExt).isFile()) return withExt;
+  }
+  for (const ext of extensions) {
+    const idxFile = path.join(basePath, `index${ext}`);
+    if (fs.existsSync(idxFile) && fs.statSync(idxFile).isFile()) return idxFile;
+  }
+  return null;
+}
+
+export function stripCommentsPreserveLines(source) {
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (quote) {
+      out += ch;
+      if (ch === '\\' && next !== undefined) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < source.length && source[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < source.length && !(source[i] === '*' && source[i + 1] === '/')) {
+        if (source[i] === '\n') out += '\n';
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || ch === '`') {
+      quote = ch;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function parseNamedSpecifiers(specBlock) {
+  const result = [];
+  for (const rawPart of specBlock.split(',')) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const cleaned = part.replace(/^type\s+/, '').trim();
+    const asMatch = cleaned.match(/^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/);
+    if (asMatch) {
+      result.push({ local: asMatch[1], exported: asMatch[2] });
+    } else if (/^[A-Za-z_$][\w$]*$/.test(cleaned)) {
+      result.push({ local: cleaned, exported: cleaned });
+    }
+  }
+  return result;
+}
+
+function splitModuleSpecifier(spec) {
+  if (spec.startsWith('@')) {
+    const parts = spec.split('/');
+    if (parts.length < 2) return { pkgName: spec, subpath: '.' };
+    const pkgName = `${parts[0]}/${parts[1]}`;
+    const rest = parts.slice(2).join('/');
+    return { pkgName, subpath: rest ? `./${rest}` : '.' };
+  }
+  const slashIdx = spec.indexOf('/');
+  if (slashIdx === -1) return { pkgName: spec, subpath: '.' };
+  return { pkgName: spec.slice(0, slashIdx), subpath: `./${spec.slice(slashIdx + 1)}` };
+}
+
+function extractNamespaceBody(text, namespaceName) {
+  const nsRe = new RegExp(`(?:^|\\n)\\s*(?:export\\s+)?(?:declare\\s+)?namespace\\s+${escapeRegExp(namespaceName)}\\s*\\{`);
+  const m = nsRe.exec(text);
+  if (!m) return null;
+  const openIdx = text.indexOf('{', m.index);
+  if (openIdx === -1) return null;
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i++) {
+    if (text[i] === '{') depth++;
+    else if (text[i] === '}') {
+      depth--;
+      if (depth === 0) return text.slice(openIdx + 1, i);
+    }
+  }
+  return null;
+}
+
+function extractCjsExports(text) {
+  const symbols = new Set();
+  let complete = true;
+  let foundAny = false;
+
+  for (const m of text.matchAll(/(?:^|[\n;])\s*(?:module\.)?exports\.([A-Za-z_$][\w$]*)\s*=/g)) {
+    symbols.add(m[1]);
+    foundAny = true;
+  }
+
+  const objRe = /(?:^|[\n;])\s*module\.exports\s*=\s*\{([\s\S]*?)\}/g;
+  let om;
+  while ((om = objRe.exec(text)) !== null) {
+    foundAny = true;
+    const body = om[1];
+    if (body.includes('...')) complete = false;
+    for (const part of body.split(',')) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const keyMatch = cleaned.match(/^([A-Za-z_$][\w$]*)(?:\s*:|\s*$)/);
+      if (keyMatch) symbols.add(keyMatch[1]);
+      else complete = false;
+    }
+  }
+
+  if (/Object\.assign\s*\(\s*(?:module\.)?exports\b/.test(text)) {
+    complete = false;
+  }
+  if (/(?:^|[\n;])\s*module\.exports\s*=\s*(?!\{)/m.test(text)) {
+    complete = false;
+  }
+  if (!foundAny) {
+    complete = false;
+  }
+  return { symbols, complete };
+}
+
+export function resolveDtsEntryForSubpath(pkgDir, pkgJson, subpath, exportsMap) {
+  if (exportsMap) {
+    const match = matchSubpathExport(exportsMap, subpath);
+    if (!match.matched) return { matched: false, file: null };
+    const rawTarget = resolveExportTarget(match.target, true);
+    if (typeof rawTarget === 'string') {
+      const substituted = match.wildcard !== undefined ? rawTarget.replace('*', match.wildcard) : rawTarget;
+      const absTarget = path.resolve(pkgDir, substituted);
+      const foundDirect = resolveCandidateFile(absTarget, ['.d.ts', '.d.mts', '.d.cts']);
+      if (foundDirect && isDtsFile(foundDirect)) {
+        return { matched: true, file: foundDirect };
+      }
+      if (/\.[mc]?js$/.test(absTarget)) {
+        const dtsSibling = absTarget.replace(/\.([mc])?js$/, '.d.$1ts');
+        const foundSibling = resolveCandidateFile(dtsSibling, ['.d.ts', '.d.mts', '.d.cts']);
+        if (foundSibling) return { matched: true, file: foundSibling };
+      }
+      const fallbackJs = resolveCandidateFile(absTarget, ['.mjs', '.js', '.cjs']);
+      if (fallbackJs) return { matched: true, file: fallbackJs };
+    }
+  }
+
+  if (subpath === '.') {
+    for (const tf of [pkgJson.types, pkgJson.typings]) {
+      if (typeof tf === 'string') {
+        const found = resolveCandidateFile(path.resolve(pkgDir, tf), ['.d.ts', '.d.mts', '.d.cts']);
+        if (found) return { matched: true, file: found };
+      }
+    }
+    const idxDts = resolveCandidateFile(path.join(pkgDir, 'index.d.ts'), ['.d.ts', '.d.mts', '.d.cts']);
+    if (idxDts) return { matched: true, file: idxDts };
+    for (const jf of [pkgJson.module, pkgJson.main]) {
+      if (typeof jf === 'string') {
+        const found = resolveCandidateFile(path.resolve(pkgDir, jf), ['.mjs', '.js', '.cjs']);
+        if (found) return { matched: true, file: found };
+      }
+    }
+    const idxJs = resolveCandidateFile(path.join(pkgDir, 'index.js'), ['.mjs', '.js', '.cjs']);
+    if (idxJs) return { matched: true, file: idxJs };
+    return { matched: true, file: null };
+  }
+
+  const subRel = subpath.startsWith('./') ? subpath.slice(2) : subpath;
+  const candidate = resolveCandidateFile(path.resolve(pkgDir, subRel), ['.d.ts', '.d.mts', '.d.cts', '.mjs', '.js', '.cjs']);
+  return { matched: true, file: candidate };
+}
+
+export function extractExportsDetailed(entryFile, options = {}) {
+  const visited = options.visited ?? new Set();
+  const root = options.root ?? null;
+  const symbols = new Set();
+  let complete = true;
+
+  if (!entryFile || !fs.existsSync(entryFile)) {
+    return { symbols, complete: false };
+  }
+  let realFile;
+  try {
+    realFile = fs.realpathSync(entryFile);
+  } catch {
+    realFile = path.resolve(entryFile);
+  }
+  if (visited.has(realFile)) {
+    return { symbols, complete: true };
+  }
+  visited.add(realFile);
+
+  let raw;
+  try {
+    raw = fs.readFileSync(realFile, 'utf8');
+  } catch {
+    return { symbols, complete: false };
+  }
+
+  const text = stripCommentsPreserveLines(raw);
+  const dir = path.dirname(realFile);
+  const isJsFile = /\.[mc]?js$|\.jsx$/i.test(realFile) && !isDtsFile(realFile);
+
+  const declRe = /^\s*export\s+(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
+  let m;
+  while ((m = declRe.exec(text)) !== null) {
+    symbols.add(m[1]);
+  }
+  if (/^\s*export\s+default\b/m.test(text)) {
+    symbols.add('default');
+  }
+
+  const starAsRe = /^\s*export\s+(?:type\s+)?\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]/gm;
+  while ((m = starAsRe.exec(text)) !== null) {
+    symbols.add(m[1]);
+  }
+
+  const starRe = /^\s*export\s+(?:type\s+)?\*\s+from\s+['"]([^'"]+)['"]/gm;
+  while ((m = starRe.exec(text)) !== null) {
+    const spec = m[1];
+    if (spec.startsWith('.')) {
+      const target = resolveCandidateFile(path.resolve(dir, spec));
+      if (target) {
+        const sub = extractExportsDetailed(target, { visited, root });
+        for (const sym of sub.symbols) {
+          if (sym !== 'default') symbols.add(sym);
+        }
+        if (!sub.complete) complete = false;
+      } else {
+        complete = false;
+      }
+    } else if (root) {
+      const { pkgName, subpath } = splitModuleSpecifier(spec);
+      const extDir = findPackageDir(root, pkgName);
+      if (extDir) {
+        const extPkg = parsePackageJson(path.join(extDir, 'package.json'));
+        const extExportsMap = extPkg.ok ? extractExportSubpaths(extPkg.raw.exports) : null;
+        const extEntry = extPkg.ok ? resolveDtsEntryForSubpath(extDir, extPkg.raw, subpath, extExportsMap) : { file: null };
+        if (extEntry.file) {
+          const sub = extractExportsDetailed(extEntry.file, { visited, root });
+          for (const sym of sub.symbols) {
+            if (sym !== 'default') symbols.add(sym);
+          }
+          if (!sub.complete) complete = false;
+        } else {
+          complete = false;
+        }
+      } else {
+        complete = false;
+      }
+    } else {
+      complete = false;
+    }
+  }
+
+  const braceRe = /^\s*export\s+(?:type\s+)?\{([^}]*)\}(?:\s*from\s+['"]([^'"]+)['"])?/gm;
+  while ((m = braceRe.exec(text)) !== null) {
+    for (const s of parseNamedSpecifiers(m[1])) {
+      symbols.add(s.exported);
+    }
+  }
+
+  const eqMatch = text.match(/^\s*export\s*=\s*([A-Za-z_$][\w$]*)/m);
+  if (eqMatch) {
+    symbols.add('default');
+    const nsBody = extractNamespaceBody(text, eqMatch[1]);
+    if (nsBody !== null) {
+      const nsDeclRe = /^\s*(?:export\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|const|let|var|class|interface|type|enum|namespace)\s+([A-Za-z_$][\w$]*)/gm;
+      let nm;
+      while ((nm = nsDeclRe.exec(nsBody)) !== null) {
+        symbols.add(nm[1]);
+      }
+    } else {
+      complete = false;
+    }
+  }
+
+  if (isJsFile && ((symbols.size === 0 && complete) || /\bmodule\.exports\b/.test(text) || /\bexports\./.test(text))) {
+    const cjs = extractCjsExports(text);
+    for (const sym of cjs.symbols) symbols.add(sym);
+    if (!cjs.complete) complete = false;
+  }
+
+  return { symbols, complete };
+}
+
+export function extractDtsExports(entryFile, visited = new Set()) {
+  return extractExportsDetailed(entryFile, { visited }).symbols;
+}
+
+export function inspectNodePackage(root, pkgName) {
+  const pkgDir = findPackageDir(root, pkgName);
+  if (!pkgDir) {
+    return {
+      installed: false,
+      name: pkgName,
+      version: null,
+      exportsMap: null,
+      exportsList: [],
+      symbols: new Set(),
+      complete: false,
+      subpathSymbols: new Map(),
+      subpathMeta: new Map(),
+    };
+  }
+  const parsed = parsePackageJson(path.join(pkgDir, 'package.json'));
+  if (!parsed.ok) {
+    return {
+      installed: true,
+      name: pkgName,
+      version: null,
+      exportsMap: null,
+      exportsList: [],
+      symbols: new Set(),
+      complete: false,
+      subpathSymbols: new Map(),
+      subpathMeta: new Map(),
+      error: parsed.error,
+    };
+  }
+
+  const exportsMap = extractExportSubpaths(parsed.raw.exports);
+  const exportsList = exportsMap ? [...exportsMap.keys()].sort(asciiCompare) : [];
+  let rootEntry = resolveDtsEntryForSubpath(pkgDir, parsed.raw, '.', exportsMap);
+
+  let typesPkgDir = null;
+  let typesPkgJson = null;
+  if (!isDtsFile(rootEntry.file) && !pkgName.startsWith('@types/')) {
+    typesPkgDir = findPackageDir(root, toTypesPkgName(pkgName));
+    if (typesPkgDir) {
+      const tp = parsePackageJson(path.join(typesPkgDir, 'package.json'));
+      if (tp.ok) {
+        typesPkgJson = tp.raw;
+        const typesEntry = resolveDtsEntryForSubpath(typesPkgDir, typesPkgJson, '.', extractExportSubpaths(typesPkgJson.exports));
+        if (typesEntry.file) rootEntry = typesEntry;
+      }
+    }
+  }
+
+  const rootExtracted = rootEntry.file
+    ? extractExportsDetailed(rootEntry.file, { root })
+    : { symbols: new Set(), complete: false };
+
+  const subpathSymbols = new Map([['.', rootExtracted.symbols]]);
+  const subpathMeta = new Map([['.', rootExtracted]]);
+
+  if (exportsMap) {
+    for (const key of exportsMap.keys()) {
+      if (key === '.' || key.includes('*')) continue;
+      let entry = resolveDtsEntryForSubpath(pkgDir, parsed.raw, key, exportsMap);
+      if (!isDtsFile(entry.file) && typesPkgDir && typesPkgJson) {
+        const te = resolveDtsEntryForSubpath(typesPkgDir, typesPkgJson, key, extractExportSubpaths(typesPkgJson.exports));
+        if (te.file) entry = te;
+      }
+      const extracted = entry.file
+        ? extractExportsDetailed(entry.file, { root })
+        : { symbols: new Set(), complete: false };
+      subpathSymbols.set(key, extracted.symbols);
+      subpathMeta.set(key, extracted);
+    }
+  }
+
+  return {
+    installed: true,
+    name: pkgName,
+    version: parsed.version,
+    pkgDir,
+    pkgJson: parsed.raw,
+    typesPkgDir,
+    typesPkgJson,
+    exportsMap,
+    exportsList,
+    symbols: rootExtracted.symbols,
+    complete: rootExtracted.complete,
+    subpathSymbols,
+    subpathMeta,
+    entryFile: rootEntry.file,
+  };
+}
+
+export function parseSourceImports(content, options = {}) {
+  const aliases = options.aliases ?? [];
+  const cleaned = stripCommentsPreserveLines(String(content ?? ''));
+  const imports = [];
+
+  const importRe = /(?:^|[\n;])\s*import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g;
+  let m;
+  while ((m = importRe.exec(cleaned)) !== null) {
+    const clause = m[1].trim();
+    const specifier = m[2].trim();
+    if (
+      specifier.startsWith('.') ||
+      specifier.startsWith('/') ||
+      specifier.startsWith('node:') ||
+      NODE_BUILTINS.has(specifier) ||
+      isAliasSpecifier(specifier, aliases)
+    ) {
+      continue;
+    }
+    const importOffset = m[0].search(/\bimport\b/);
+    const line = lineNumberAt(cleaned, m.index + (importOffset >= 0 ? importOffset : 0));
+    const names = [];
+    let defaultImport = null;
+    let isNamespace = false;
+
+    if (clause.startsWith('*')) {
+      isNamespace = true;
+    } else {
+      const braceMatch = clause.match(/\{([\s\S]*?)\}/);
+      if (braceMatch) {
+        for (const spec of parseNamedSpecifiers(braceMatch[1])) {
+          names.push(spec.local);
+        }
+      }
+      const beforeBrace = braceMatch ? clause.slice(0, braceMatch.index).replace(/,\s*$/, '').trim() : clause;
+      if (beforeBrace && /^[A-Za-z_$][\w$]*$/.test(beforeBrace)) {
+        defaultImport = beforeBrace;
+      }
+    }
+
+    const { pkgName, subpath } = splitModuleSpecifier(specifier);
+    imports.push({ specifier, pkgName, subpath, names, defaultImport, isNamespace, line, kind: 'esm' });
+  }
+
+  const sideEffectRe = /(?:^|[\n;])\s*import\s+['"]([^'"]+)['"]/g;
+  while ((m = sideEffectRe.exec(cleaned)) !== null) {
+    const specifier = m[1].trim();
+    if (
+      specifier.startsWith('.') ||
+      specifier.startsWith('/') ||
+      specifier.startsWith('node:') ||
+      NODE_BUILTINS.has(specifier) ||
+      isAliasSpecifier(specifier, aliases)
+    ) {
+      continue;
+    }
+    const importOffset = m[0].search(/\bimport\b/);
+    const line = lineNumberAt(cleaned, m.index + (importOffset >= 0 ? importOffset : 0));
+    const { pkgName, subpath } = splitModuleSpecifier(specifier);
+    imports.push({ specifier, pkgName, subpath, names: [], defaultImport: null, isNamespace: false, line, kind: 'side-effect' });
+  }
+
+  const requireRe = /(?:const|let|var)\s+(\{[^}]*\}|[A-Za-z_$][\w$]*)?\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  while ((m = requireRe.exec(cleaned)) !== null) {
+    const binding = (m[1] ?? '').trim();
+    const specifier = m[2].trim();
+    if (
+      specifier.startsWith('.') ||
+      specifier.startsWith('/') ||
+      specifier.startsWith('node:') ||
+      NODE_BUILTINS.has(specifier) ||
+      isAliasSpecifier(specifier, aliases)
+    ) {
+      continue;
+    }
+    const line = lineNumberAt(cleaned, m.index);
+    const names = [];
+    if (binding.startsWith('{') && binding.endsWith('}')) {
+      for (const rawPart of binding.slice(1, -1).split(',')) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        const colonIdx = part.indexOf(':');
+        const sym = colonIdx === -1 ? part : part.slice(0, colonIdx).trim();
+        if (/^[A-Za-z_$][\w$]*$/.test(sym)) names.push(sym);
+      }
+    }
+    const { pkgName, subpath } = splitModuleSpecifier(specifier);
+    imports.push({ specifier, pkgName, subpath, names, defaultImport: null, isNamespace: false, line, kind: 'cjs' });
+  }
+
+  return imports;
+}

@@ -255,4 +255,50 @@ describe('token-diet', () => {
     assert.equal(shadow[0].kind, 'shadowing');
     assert.ok(shadow[0].containment >= 0.75);
   });
+
+  it('reports top 5 startup token offenders on budget warnings and --verbose, plus duplicate names across global dirs', () => {
+    const root = makeTempDir();
+    const skillsDir = path.join(root, '.agents', 'skills');
+    for (let i = 1; i <= 20; i++) {
+      const name = `heavy-skill-${i}`;
+      const dir = path.join(skillsDir, name);
+      fs.mkdirSync(dir, { recursive: true });
+      const uniq = `scope${i}a scope${i}b scope${i}c scope${i}d scope${i}e `.repeat(13); // ~650 chars
+      const extra = i === 20 ? ' EXTRA'.repeat(30) : (i === 19 ? ' EXTRA'.repeat(15) : '');
+      fs.writeFileSync(
+        path.join(dir, 'SKILL.md'),
+        `---\nname: ${name}\ndescription: "Skill ${i} ${uniq}${extra} Use ONLY when running heavy${i}. Do NOT use when doing other tasks."\n---\n# ${name}\n`,
+        'utf8'
+      );
+    }
+
+    const report = runLint({ root });
+    assert.equal(report.exitCode, 1);
+    assert.equal(report.tokenTax.topOffenders.length, 5);
+    assert.equal(report.tokenTax.topOffenders[0].name, 'heavy-skill-20');
+    assert.equal(report.tokenTax.topOffenders[1].name, 'heavy-skill-19');
+    assert.ok(report.tokenTax.ceilingPercent > 0);
+    const md = formatReport(report);
+    assert.match(md, /Top startup metadata consumers:/);
+    assert.match(md, /heavy-skill-20/);
+    assert.match(md, /% of 15000-char ceiling/);
+
+    const verboseClean = runLint({
+      root: makeTempDir(),
+      skillsDir: path.join(REPO_ROOT, 'skills'),
+      verbose: true,
+      force: true,
+    });
+    assert.equal(verboseClean.exitCode, 0);
+    assert.match(formatReport(verboseClean), /Top startup metadata consumers:/);
+
+    const gBase = makeTempDir();
+    const dirA = path.join(gBase, 'a');
+    const dirB = path.join(gBase, 'b');
+    copyDir(path.join(FIXTURES_DIR, 'clean-skill'), path.join(dirA, 'clean-skill'));
+    copyDir(path.join(FIXTURES_DIR, 'clean-skill'), path.join(dirB, 'clean-skill'));
+    const dupReport = runLint({ root: makeTempDir(), global: true, globalDirs: [dirA, dirB, dirA] });
+    assert.ok(dupReport.warnings.some((w) => w.rule === 'DUPLICATE_SKILL_NAME'));
+    assert.equal(dupReport.totalSkills, 2);
+  });
 });

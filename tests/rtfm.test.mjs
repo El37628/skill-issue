@@ -12,6 +12,11 @@ import {
   parseRequirementsTxt,
   parsePyprojectToml,
   parsePythonImports,
+  parseCargoToml,
+  parseCargoLock,
+  inspectRustWorkspace,
+  parseRustImports,
+  suggestExports,
   discoverPythonVenv,
   inspectPythonVenv,
   runCheck,
@@ -60,7 +65,7 @@ describe('rtfm', () => {
 
     const first = runCheck({ root, noGoDoc: true });
     assert.equal(first.exitCode, 0);
-    assert.equal(first.manifestCount, 4);
+    assert.equal(first.manifestCount, 6);
     assert.equal(first.skipped, false);
     const acme = first.realitySheet.node.find((p) => p.name === 'acme-sdk');
     assert.equal(acme.installed, '2.1.0');
@@ -72,7 +77,7 @@ describe('rtfm', () => {
     const second = runCheck({ root, noGoDoc: true });
     assert.equal(second.exitCode, 0);
     assert.equal(second.skipped, true);
-    assert.equal(formatReport(second), 'OK: 4 manifests verified (0 changed, 0 scanned).');
+    assert.equal(formatReport(second), 'OK: 6 manifests verified (0 changed, 0 scanned).');
 
     const pkgPath = path.join(root, 'package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
@@ -102,8 +107,8 @@ describe('rtfm', () => {
     assert.equal(report.exitCode, 2);
     assert.ok(report.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.line === 1 && f.message.includes('legacyConnect')));
     assert.ok(report.findings.some((f) => f.rule === 'MISSING_SUBPATH_EXPORT' && f.line === 2 && f.message.includes('./subpath')));
-    assert.ok(!report.findings.some((f) => f.message.includes('createClient')));
-    assert.ok(!report.findings.some((f) => f.message.includes('formatDate')));
+    assert.ok(!report.findings.some((f) => f.message.includes('Symbol "createClient"')));
+    assert.ok(!report.findings.some((f) => f.message.includes('Symbol "formatDate"')));
   });
 
   it('parses go.mod direct and indirect dependencies with --no-go-doc', () => {
@@ -291,6 +296,54 @@ describe('rtfm', () => {
     assert.equal(pyReport.exitCode, 2);
     assert.ok(pyReport.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('MissingSymbol')));
     assert.ok(pyReport.findings.some((f) => f.rule === 'UNINSTALLED_IMPORT' && f.message.includes('nonexistent_pkg')));
-    assert.ok(!pyReport.findings.some((f) => f.message.includes('FastAPI')));
+    assert.ok(!pyReport.findings.some((f) => f.message.includes('Symbol "FastAPI"')));
+  });
+
+  it('suggests closest/available exports on MISSING_EXPORT and supports Rust Cargo.toml/Cargo.lock/.rs checks', () => {
+    const root = materializeDriftedProject();
+
+    assert.deepEqual(
+      suggestExports('creatClient', ['createClient', 'ClientOptions', 'helperA']),
+      ['createClient']
+    );
+
+    const tsReport = runCheck({ root, files: [path.join(root, 'src', 'app.ts')], noGoDoc: true });
+    const missingLegacy = tsReport.findings.find((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('legacyConnect'));
+    assert.ok(missingLegacy);
+    assert.match(missingLegacy.message, /available: .*createClient/);
+
+    const cargo = parseCargoToml(path.join(DRIFTED_FIXTURE, 'Cargo.toml'));
+    assert.equal(cargo.packageName, 'drifted-demo');
+    assert.equal(cargo.edition, '2021');
+    assert.equal(cargo.dependencies.length, 2);
+
+    const locked = parseCargoLock(path.join(DRIFTED_FIXTURE, 'Cargo.lock'));
+    assert.deepEqual(locked.get('tokio'), ['1.41.1']);
+
+    const rsImps = parseRustImports(fs.readFileSync(path.join(DRIFTED_FIXTURE, 'src', 'main.rs'), 'utf8'));
+    assert.deepEqual(rsImps.map((i) => i.crate), ['serde', 'tokio', 'reqwest']);
+
+    const rsReport = runCheck({ root, files: [path.join(root, 'src', 'main.rs')], noGoDoc: true });
+    assert.equal(rsReport.exitCode, 2);
+    assert.ok(rsReport.findings.some((f) => f.rule === 'UNINSTALLED_IMPORT' && f.message.includes('reqwest')));
+    assert.ok(!rsReport.findings.some((f) => f.message.includes('serde') || f.message.includes('tokio')));
+
+    // Cargo.toml vs Cargo.lock mismatch
+    const rustMismatchRoot = makeTempDir();
+    fs.writeFileSync(path.join(rustMismatchRoot, 'Cargo.toml'), '[package]\nname = "mm"\nversion = "0.1.0"\n[dependencies]\ntokio = "2.0"\n', 'utf8');
+    fs.writeFileSync(path.join(rustMismatchRoot, 'Cargo.lock'), '[[package]]\nname = "tokio"\nversion = "1.41.1"\n', 'utf8');
+    const mm = inspectRustWorkspace(rustMismatchRoot);
+    assert.ok(mm.findings.some((f) => f.rule === 'VERSION_MISMATCH' && f.message.includes('tokio')));
+
+    // --check-skills catches outdated Rust crate version
+    const skillDir = path.join(root, 'rust_skills', 'async-guide');
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(skillDir, 'SKILL.md'),
+      '---\nname: async-guide\ndescription: Async notes.\n---\n# Async\nUse tokio@0.2 for runtime setup.\n',
+      'utf8'
+    );
+    const skillDrift = runCheck({ root, checkSkills: true, skillsDir: path.join(root, 'rust_skills'), noGoDoc: true });
+    assert.ok(skillDrift.findings.some((f) => f.rule === 'SKILL_VERSION_DRIFT' && f.message.includes('tokio')));
   });
 });
