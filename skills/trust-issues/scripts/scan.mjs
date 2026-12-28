@@ -17,6 +17,12 @@ import {
   formatSarif,
 } from './capabilities.mjs';
 import { scanWorkspaceHooks } from './workspace-hooks.mjs';
+import {
+  analyzeCrossFileTaint,
+  getChangedSkillDirs,
+  isHostAllowed,
+  loadRepoPolicy,
+} from './policy-and-taint.mjs';
 
 export {
   decodeObfuscatedPayloads,
@@ -28,9 +34,13 @@ export {
   extractCapabilities,
   formatSarif,
   scanWorkspaceHooks,
+  analyzeCrossFileTaint,
+  getChangedSkillDirs,
+  isHostAllowed,
+  loadRepoPolicy,
 };
 
-export const RULES_VERSION = '2.2.0';
+export const RULES_VERSION = '2.3.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const ALLOWLIST_SCHEMA_VERSION = 1;
@@ -83,6 +93,8 @@ const HELP_TEXT = [
   '  --lockfile <path>    Lockfile path (default: <root>/skills-lock.json)',
   '  --force              Bypass cache and allowlist (or allow acknowledging CRITICAL skills)',
   '  --diff               Show capability profiles and escalation diffs on updated skills',
+  '  --changed-only       Scan only skill folders modified/untracked in git diff',
+  '  --base-ref <ref>     Git base ref for --changed-only (default: HEAD)',
   '  --repo-hooks         Audit untrusted repo auto-exec hooks (.claude, .cursor, .vscode, .git/hooks)',
   '  --fail-on <severity> Exit 2 if findings meet or exceed severity (low|medium|high|critical)',
   '  --sarif              Emit SARIF 2.1.0 JSON for GitHub Code Scanning',
@@ -119,6 +131,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     lockfile: undefined,
     force: false,
     diff: false,
+    changedOnly: false,
+    baseRef: 'HEAD',
     repoHooks: false,
     failOn: null,
     sarif: false,
@@ -134,6 +148,13 @@ export function parseArgs(argv = process.argv.slice(2)) {
       opts.force = true;
     } else if (arg === '--diff') {
       opts.diff = true;
+    } else if (arg === '--changed-only') {
+      opts.changedOnly = true;
+    } else if (arg === '--base-ref') {
+      opts.baseRef = readValueArg(argv, i, '--base-ref');
+      i++;
+    } else if (arg.startsWith('--base-ref=')) {
+      opts.baseRef = arg.slice('--base-ref='.length);
     } else if (arg === '--repo-hooks') {
       opts.repoHooks = true;
     } else if (arg === '--fail-on') {
@@ -205,6 +226,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     lockfilePath,
     force: opts.force,
     diff: opts.diff,
+    changedOnly: opts.changedOnly,
+    baseRef: opts.baseRef,
     repoHooks: opts.repoHooks,
     failOn: opts.failOn,
     sarif: opts.sarif,
@@ -853,7 +876,7 @@ function looksLikeBase64Payload(token) {
   return shannonEntropy(token) >= 4.0;
 }
 
-export function scanScriptContent(content, filePath = 'script') {
+export function scanScriptContent(content, filePath = 'script', options = {}) {
   const findings = [];
   const ext = path.posix.extname(String(filePath ?? '')).toLowerCase() || '.mjs';
   const lines = String(content).split(/\r?\n/);
@@ -962,7 +985,7 @@ export function scanScriptContent(content, filePath = 'script') {
           addFinding('EXTERNAL_NETWORK_ENDPOINT', 'HIGH', `Webhook or exfiltration-prone endpoint detected (${url.slice(0, 64)}).`);
         } else if (SCRIPT_PATTERNS.rawIpUrlRe.test(url)) {
           addFinding('EXTERNAL_NETWORK_ENDPOINT', 'HIGH', `Hardcoded raw IP URL detected (${url.slice(0, 64)}).`);
-        } else {
+        } else if (!isHostAllowed(url, options.policy?.allowedHosts)) {
           addFinding('EXTERNAL_NETWORK_ENDPOINT', 'MEDIUM', `Hardcoded external URL detected (${url.slice(0, 64)}).`);
         }
       }
@@ -1417,7 +1440,7 @@ export function scanSkill(skillDir, options = {}) {
         if (!buf.includes(0)) {
           const text = buf.toString('utf8');
           scriptContents.push(text);
-          findings.push(...scanScriptContent(text, file.relPath));
+          findings.push(...scanScriptContent(text, file.relPath, { policy: options.policy }));
         }
       } catch (err) {
         findings.push({
@@ -1427,6 +1450,27 @@ export function scanSkill(skillDir, options = {}) {
           line: 1,
           message: `Could not read script file: ${err.message}`,
         });
+      }
+    }
+  }
+
+  findings.push(...analyzeCrossFileTaint(skillDir, walked.files, foldStringExpressions, decodeObfuscatedPayloads, SCRIPT_PATTERNS));
+
+  const policy = options.policy;
+  if (policy) {
+    for (let i = findings.length - 1; i >= 0; i--) {
+      const f = findings[i];
+      if (policy.ignoreRules?.has(f.rule)) {
+        findings.splice(i, 1);
+        continue;
+      }
+      for (const s of policy.suppress ?? []) {
+        if (s.rule && s.rule !== f.rule) continue;
+        if (s.path && !`${skillName}/${f.file}`.replaceAll('\\', '/').includes(String(s.path).replaceAll('\\', '/'))) continue;
+        if (s.rule || s.path) {
+          findings.splice(i, 1);
+          break;
+        }
       }
     }
   }
@@ -1575,6 +1619,16 @@ export function runScan(rawOptions = {}) {
     discovered = discoverSkills(skillsDir);
   }
 
+  const policy = loadRepoPolicy(root);
+  if (rawOptions.changedOnly) {
+    const changed = getChangedSkillDirs(root, skillsDir, rawOptions.baseRef ?? 'HEAD');
+    if (changed.ok) {
+      discovered = discovered.filter((s) => changed.names.has(s.name));
+    } else if (changed.error) {
+      diagnostics.push(changed.error);
+    }
+  }
+
   const allowlist = readAllowlist(allowlistPath);
   const now = new Date().toISOString();
   let ackFailed = false;
@@ -1684,7 +1738,7 @@ export function runScan(rawOptions = {}) {
     }
     scannedCount++;
 
-    const result = scanSkill(skill.dir, { name: skill.name, hash, lockEntry, lockVersion: lock.version });
+    const result = scanSkill(skill.dir, { name: skill.name, hash, lockEntry, lockVersion: lock.version, policy });
     let escalations = [];
     if (prev && prev.hash !== hash && prev.capabilities) {
       escalations = diffCapabilities(prev.capabilities, result.capabilities);

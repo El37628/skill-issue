@@ -80,6 +80,13 @@ jobs:
         run: |
           node skills/rules-diet/scripts/lint-rules.mjs --force
           node skills/rules-diet/scripts/lint-rules.mjs
+      - name: Dogfood composite GitHub Action (uses ./ )
+        uses: ./
+        with:
+          skills-dir: skills
+          strict: 'true'
+          fail-on: high
+          write-summary: 'true'
       - name: Dogfood unified CLI (merged SARIF + HTML dashboard)
         shell: bash
         run: |

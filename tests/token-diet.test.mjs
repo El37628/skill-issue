@@ -400,4 +400,43 @@ describe('token-diet', () => {
     assert.equal(report.exitCode, 0, formatReport(report));
     assert.equal(report.totalSkills, 1);
   });
+
+  it('tracks runner-up margin and fragileCount in runEvalSuite and honors policy client budget', () => {
+    const closeSkills = [
+      { name: 'alpha-tool', description: 'Formats markdown tables cleanly. Use ONLY when formatting markdown tables.' },
+      { name: 'beta-tool', description: 'Formats markdown lists cleanly. Use ONLY when formatting markdown lists.' },
+    ];
+    const res = runEvalSuite(
+      [{ prompt: 'format markdown tables and lists', expect: 'alpha-tool' }],
+      closeSkills,
+      scorePromptAgainstSkills,
+      { minMargin: 0.5 }
+    );
+    assert.equal(res.passed, 1);
+    assert.equal(res.fragileCount, 1);
+    assert.equal(res.results[0].fragile, true);
+    assert.equal(res.results[0].runnerUp, 'beta-tool');
+    const wide = runEvalSuite(
+      [{ prompt: 'format markdown tables and lists', expect: 'alpha-tool' }],
+      closeSkills,
+      scorePromptAgainstSkills,
+      { minMargin: 0.25 }
+    );
+    assert.equal(wide.fragileCount, 0);
+
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, '.agents', 'skills', 'clean-one'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, '.agents', 'skills', 'clean-one', 'SKILL.md'),
+      '---\nname: clean-one\ndescription: Audits SQL schemas. Use ONLY when auditing SQL schemas. Do NOT use otherwise.\n---\n# SQL\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, '.agents', 'skill-issue.config.json'),
+      JSON.stringify({ budgets: { client: 'cursor' } }),
+      'utf8'
+    );
+    const rep = runLint({ root, force: true });
+    assert.equal(rep.tokenTax.client, 'cursor');
+  });
 });

@@ -40,7 +40,7 @@ import {
 import { renderHtmlReport } from './html-report.mjs';
 import { probeHttpMcpServer } from './http-probe.mjs';
 
-export const CLI_VERSION = '3.0.0';
+export const CLI_VERSION = '3.1.0';
 
 const SEVERITY_ORDER = {
   CRITICAL: 4,
@@ -89,6 +89,7 @@ const HELP_TEXT = [
   '  --no-rtfm             Skip rtfm',
   '  --check-rtfm          Force rtfm even if no manifests are detected',
   '  --cache <path>        Shared cache JSON path',
+  '  --summary-file <path> Write Markdown Job Summary (e.g. $GITHUB_STEP_SUMMARY)',
   '  --sarif [file]        Emit merged SARIF 2.1.0 (writes file if path given, else stdout)',
   '  --html [file]         Emit single-file HTML dashboard (writes file if path given, else stdout)',
   '  --json                Emit combined JSON summary',
@@ -142,6 +143,7 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     noRtfm: false,
     checkRtfm: false,
     cachePath: undefined,
+    summaryFile: null,
     sarif: false,
     sarifFile: null,
     html: false,
@@ -180,6 +182,8 @@ export function parseCliArgs(argv = process.argv.slice(2)) {
     else if (arg.startsWith('--probe-timeout=')) opts.probeTimeoutMs = Number(arg.slice('--probe-timeout='.length));
     else if (arg === '--cache') { opts.cachePath = path.resolve(readValueArg(rest, i, '--cache')); i++; }
     else if (arg.startsWith('--cache=')) opts.cachePath = path.resolve(arg.slice('--cache='.length));
+    else if (arg === '--summary-file') { opts.summaryFile = path.resolve(readValueArg(rest, i, '--summary-file')); i++; }
+    else if (arg.startsWith('--summary-file=')) opts.summaryFile = path.resolve(arg.slice('--summary-file='.length));
     else if (arg === '--sarif') {
       opts.sarif = true;
       if (rest[i + 1] && !rest[i + 1].startsWith('-')) {
@@ -433,6 +437,59 @@ function formatUnifiedText(summary) {
   return lines.join('\n');
 }
 
+export function renderStepSummary(summary) {
+  const badge = summary.exitCode === 0 ? 'PASS' : (summary.exitCode === 1 ? 'WARN' : 'RISK');
+  const trust = summary.reports?.trust ?? null;
+  const tokens = summary.reports?.tokens ?? null;
+  const mcp = summary.reports?.mcp ?? null;
+  const rules = summary.reports?.rules ?? null;
+  const rtfm = summary.reports?.rtfm ?? null;
+
+  const lines = [
+    `## skill-issue v${summary.version} Audit — **${badge}**`,
+    '',
+    '| Check | Status | Details |',
+    '|---|---|---|',
+  ];
+  if (trust) {
+    lines.push(`| \`trust-issues\` | ${trust.exitCode === 0 ? 'PASS' : (trust.exitCode === 1 ? 'WARN' : 'RISK')} | ${trust.totalSkills} skills, ${trust.flagged?.length ?? 0} flagged |`);
+  }
+  if (tokens) {
+    const pct = tokens.tokenTax?.ceilingPercent ?? 0;
+    lines.push(`| \`token-diet\` | ${tokens.exitCode === 0 ? 'PASS' : (tokens.exitCode === 1 ? 'WARN' : 'RISK')} | ~${tokens.tokenTax?.totalMetadataTokens ?? 0} tok (${pct}% ceiling), ${tokens.errors?.length ?? 0} errors, ${tokens.warnings?.length ?? 0} warnings |`);
+  }
+  if (mcp) {
+    lines.push(`| \`mcp-diet\` | ${mcp.exitCode === 0 ? 'PASS' : (mcp.exitCode === 1 ? 'WARN' : 'RISK')} | ${mcp.serverCount ?? 0} servers, ${mcp.findings?.length ?? 0} findings |`);
+  }
+  if (rules) {
+    lines.push(`| \`rules-diet\` | ${rules.exitCode === 0 ? 'PASS' : (rules.exitCode === 1 ? 'WARN' : 'RISK')} | ${rules.fileCount ?? 0} files, ~${rules.totalTokens ?? 0} tok, ${rules.findings?.length ?? 0} findings |`);
+  }
+  if (rtfm) {
+    lines.push(`| \`rtfm\` | ${rtfm.exitCode === 0 ? 'PASS' : (rtfm.exitCode === 1 ? 'WARN' : 'RISK')} | ${rtfm.manifestCount ?? 0} manifests, ${rtfm.findings?.length ?? 0} drift findings |`);
+  }
+
+  const scorecards = trust?.scorecards ?? [];
+  if (scorecards.length > 0) {
+    lines.push('', '### Skills Trust Scorecard', '', '| Skill | Grade | Score |', '|---|---|---|');
+    for (const sc of scorecards) {
+      lines.push(`| \`${sc.name}\` | **${sc.grade}** | ${sc.score}/100 |`);
+    }
+  }
+
+  const allFindings = Array.isArray(summary.findings) ? summary.findings : [];
+  if (allFindings.length > 0) {
+    const shown = allFindings.slice(0, 25);
+    lines.push('', `### Top Findings (${shown.length}/${allFindings.length})`, '', '| Severity | Tool | Rule | Location | Message |', '|---|---|---|---|---|');
+    for (const f of shown) {
+      const loc = `${f.file ?? ''}${f.line ? `:${f.line}` : ''}`;
+      const msg = String(f.message ?? '').replaceAll('|', '\\|').replace(/\r?\n/g, ' ');
+      lines.push(`| **${f.severity}** | \`${f.tool}\` | \`${f.rule}\` | \`${loc}\` | ${msg} |`);
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
 async function runSubcommand(subcommand, rest) {
   if (subcommand === 'trust') {
     const opts = parseTrustArgs(rest);
@@ -511,6 +568,10 @@ if (isDirectRun(import.meta.url)) {
       if (opts.htmlFile && html !== null) {
         fs.mkdirSync(path.dirname(opts.htmlFile), { recursive: true });
         fs.writeFileSync(opts.htmlFile, html, 'utf8');
+      }
+      if (opts.summaryFile) {
+        fs.mkdirSync(path.dirname(opts.summaryFile), { recursive: true });
+        fs.appendFileSync(opts.summaryFile, renderStepSummary(summary), 'utf8');
       }
 
       if (opts.sarif && !opts.sarifFile) {

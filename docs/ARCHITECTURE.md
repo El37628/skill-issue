@@ -13,7 +13,8 @@ skill-issue/
 ├── AGENTS.md
 ├── CHANGELOG.md
 ├── README.md
-├── action.yml                       # Reusable composite GitHub Action
+├── action.yml                       # Reusable composite GitHub Action (env-hardened + Job Summary)
+├── .pre-commit-hooks.yaml           # pre-commit framework hooks for all 5 skills + unified CLI
 ├── package.json                     # Zero-dep root manifest exposing bin/cli.mjs
 ├── bin/
 │   ├── cli.mjs                      # Unified orchestrator, SARIF merger & subcommand router
@@ -72,29 +73,29 @@ Cache file location: `.agents/.skill-issue-cache.json` (configurable via `--cach
 {
   "schemaVersion": 1,
   "trustIssues": {
-    "rulesVersion": "2.2.0",
+    "rulesVersion": "2.3.0",
     "skills": {
       "golang-code-style": { "hash": "sha256...", "status": "clean", "capabilities": {}, "scannedAt": "2026-12-27T00:00:00Z" }
     }
   },
   "tokenDiet": {
-    "rulesVersion": "2.1.0",
+    "rulesVersion": "2.2.0",
     "combinedFrontmatterHash": "sha256..."
   },
   "rtfm": {
-    "rulesVersion": "2.1.0",
+    "rulesVersion": "2.2.0",
     "manifests": {
       "package.json": "sha256...",
       "go.mod": "sha256..."
     }
   },
   "mcpDiet": {
-    "rulesVersion": "1.2.0",
+    "rulesVersion": "1.3.0",
     "configs": { ".mcp.json": "sha256..." },
     "tools": { "server::tool": "sha256..." }
   },
   "rulesDiet": {
-    "rulesVersion": "1.1.0",
+    "rulesVersion": "1.2.0",
     "strict": false,
     "files": { "AGENTS.md": "sha256..." }
   }

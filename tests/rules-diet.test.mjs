@@ -132,4 +132,49 @@ describe('rules-diet', () => {
     assert.equal(runRulesAudit({ root, failOn: 'HIGH', force: true }).exitCode, 0);
     assert.equal(runRulesAudit({ root, failOn: 'MEDIUM', force: true }).exitCode, 2);
   });
+
+  it('validates .mdc/instructions.md globs, alwaysApply bloat, Makefile targets, Python refs, and repo policy', () => {
+    const root = makeTempDir();
+    fs.mkdirSync(path.join(root, '.cursor', 'rules'), { recursive: true });
+    fs.mkdirSync(path.join(root, '.github', 'instructions'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'src', 'app.ts'), 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(root, 'Makefile'), 'build:\n\techo build\n', 'utf8');
+
+    const longBody = Array.from({ length: 130 }, (_, i) => `- Rule ${i}: keep modules explicit.`).join('\n');
+    fs.writeFileSync(
+      path.join(root, '.cursor', 'rules', 'frontend.mdc'),
+      `---\ndescription: Frontend rules\nglobs: ["src/**/*.tsx", "src/*.ts"]\nalwaysApply: true\n---\n${longBody}\n`,
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, '.github', 'instructions', 'py.instructions.md'),
+      '---\napplyTo: "backend/**/*.py"\n---\nUse python helpers.\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'AGENTS.md'),
+      '```bash\nmake build\nmake missing-target\npython scripts/missing.py\n```\n',
+      'utf8'
+    );
+
+    const rep = runRulesAudit({ root, force: true });
+    assert.equal(rep.exitCode, 1, formatReport(rep));
+    const deadGlobs = rep.findings.filter((f) => f.rule === 'DEAD_RULE_GLOB');
+    assert.equal(deadGlobs.length, 2); // src/**/*.tsx and backend/**/*.py (src/*.ts matches!)
+    assert.ok(rep.findings.some((f) => f.rule === 'ALWAYS_APPLY_BLOAT'));
+    assert.ok(rep.findings.some((f) => f.rule === 'DEAD_SCRIPT_REF' && f.message.includes('missing-target')));
+    assert.ok(!rep.findings.some((f) => f.rule === 'DEAD_SCRIPT_REF' && f.message.includes('"build"')));
+    assert.ok(rep.findings.some((f) => f.rule === 'DEAD_FILE_REF' && f.message.includes('scripts/missing.py')));
+
+    // Policy ignoreRules suppresses specified rule
+    fs.mkdirSync(path.join(root, '.agents'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, '.agents', 'skill-issue.config.json'),
+      JSON.stringify({ ignoreRules: ['ALWAYS_APPLY_BLOAT', 'DEAD_RULE_GLOB'] }),
+      'utf8'
+    );
+    const suppressed = runRulesAudit({ root, force: true });
+    assert.ok(!suppressed.findings.some((f) => f.rule === 'ALWAYS_APPLY_BLOAT' || f.rule === 'DEAD_RULE_GLOB'));
+  });
 });

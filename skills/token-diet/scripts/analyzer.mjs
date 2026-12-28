@@ -196,16 +196,21 @@ export function computeTfIdfCollisions(skills, helpers, options = {}) {
   return collisions;
 }
 
-export function runEvalSuite(cases, skills, scoreFn) {
+export function runEvalSuite(cases, skills, scoreFn, options = {}) {
   const list = Array.isArray(cases) ? cases : [];
+  const minMargin = Number.isFinite(Number(options.minMargin)) ? Number(options.minMargin) : 0.15;
   const results = [];
   let passed = 0;
   let failed = 0;
+  let fragileCount = 0;
 
   for (const tc of list) {
     const prompt = String(tc?.prompt ?? '');
     const ranked = scoreFn(prompt, skills);
     const top = ranked[0] ?? null;
+    const runnerUp = ranked[1] ?? null;
+    const runnerUpScore = runnerUp ? runnerUp.score : 0;
+    const margin = Number(((top ? top.score : 0) - runnerUpScore).toFixed(3));
     const expectedList = tc.expect === null || tc.expect === undefined
       ? null
       : (Array.isArray(tc.expect) ? tc.expect : [tc.expect]);
@@ -236,6 +241,15 @@ export function runEvalSuite(cases, skills, scoreFn) {
       }
     }
 
+    const fragile = Boolean(
+      ok &&
+      expectedList !== null &&
+      runnerUp &&
+      runnerUp.verdict !== 'SUPPRESSED' &&
+      margin < minMargin
+    );
+    if (fragile) fragileCount++;
+
     if (ok) passed++;
     else failed++;
 
@@ -245,6 +259,10 @@ export function runEvalSuite(cases, skills, scoreFn) {
       actual: top ? top.name : null,
       verdict: top ? top.verdict : 'NO_MATCH',
       score: top ? top.score : 0,
+      runnerUp: runnerUp ? runnerUp.name : null,
+      runnerUpScore,
+      margin,
+      fragile,
       passed: ok,
       reasons,
     });
@@ -254,6 +272,8 @@ export function runEvalSuite(cases, skills, scoreFn) {
     total: list.length,
     passed,
     failed,
+    fragileCount,
+    minMargin,
     results,
   };
 }

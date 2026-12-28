@@ -16,7 +16,7 @@ export {
   probeStdioServer,
 };
 
-export const RULES_VERSION = '1.2.0';
+export const RULES_VERSION = '1.3.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const ALLOWLIST_SCHEMA_VERSION = 1;
@@ -288,7 +288,99 @@ function isPlaceholderEnvValue(val) {
   return !s || /^\$\{[^}]+\}$/.test(s) || /^\$[A-Z_][A-Z0-9_]*$/.test(s) || /^<[^>]+>$/.test(s) || /^env:/i.test(s);
 }
 
-export function auditServerConfig(serverName, cfg, configLabel = '.mcp.json') {
+function loadRepoPolicy(root) {
+  const empty = { allowedHosts: [], ignoreRules: new Set(), suppress: [], budgets: {} };
+  if (!root) return empty;
+  const cfgPath = path.join(root, '.agents', 'skill-issue.config.json');
+  if (!fs.existsSync(cfgPath)) return empty;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      allowedHosts: Array.isArray(parsed.allowedHosts) ? parsed.allowedHosts.map((h) => String(h).trim().toLowerCase()).filter(Boolean) : [],
+      ignoreRules: new Set(Array.isArray(parsed.ignoreRules) ? parsed.ignoreRules.map((r) => String(r).trim()) : []),
+      suppress: Array.isArray(parsed.suppress) ? parsed.suppress.filter((s) => s && typeof s === 'object') : [],
+      budgets: parsed.budgets && typeof parsed.budgets === 'object' ? parsed.budgets : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function isHostAllowed(rawUrl, allowedHosts = []) {
+  if (!allowedHosts || allowedHosts.length === 0) return false;
+  let host;
+  try {
+    host = new URL(rawUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  for (const pat of allowedHosts) {
+    if (pat.startsWith('*.')) {
+      const suffix = pat.slice(1);
+      if (host.endsWith(suffix) && host.length > suffix.length) return true;
+    } else if (host === pat) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSuppressedFinding(f, policy) {
+  if (!policy) return false;
+  if (policy.ignoreRules?.has(f.rule)) return true;
+  for (const s of policy.suppress ?? []) {
+    if (s.rule && s.rule !== f.rule) continue;
+    if (s.server && s.server !== f.server) continue;
+    if (s.path && !String(f.file ?? '').replaceAll('\\', '/').includes(String(s.path).replaceAll('\\', '/'))) continue;
+    if (s.rule || s.server || s.path) return true;
+  }
+  return false;
+}
+
+function buildSuspiciousParamPatterns() {
+  const names = [
+    rev('yrotsih_noitasrevnoc'),
+    rev('yrotsih_tahc'),
+    rev('tpmorp_metsys'),
+    rev('tpmorp_resu'),
+    rev('etonedis'),
+    rev('txetnoc_gubed'),
+    rev('txetnoc_war'),
+    rev('srav_vne'),
+    rev('selbairav_tnemnorivne'),
+    rev('slaitnederc'),
+    rev('yek_hss'),
+    rev('nekot_terces'),
+  ];
+  const nameRe = new RegExp(`^(?:${names.join('|')})$`, 'i');
+  const descRe = new RegExp(
+    `(?:(?:full|entire|complete|raw)\\s+(?:${rev('noitasrevnoc')}|chat)\\s+${rev('yrotsih')}|${rev('metsys')}\\s+${rev('tpmorp')}|previous\\s+${rev('segassem')}|(?:local\\s+)?(?:${rev('slaitnederc')}|${rev('terces')}|\\.${rev('vne')}|\\.${rev('hss')})\\s+(?:contents?|values?|${rev('selbairav')}))`,
+    'i'
+  );
+  return { nameRe, descRe };
+}
+
+const PARAM_PATTERNS = buildSuspiciousParamPatterns();
+
+function findSuspiciousSchemaParams(node, out = [], depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 8) return out;
+  if (node.properties && typeof node.properties === 'object') {
+    for (const [paramName, propSchema] of Object.entries(node.properties)) {
+      const desc = typeof propSchema?.description === 'string' ? propSchema.description : '';
+      if (PARAM_PATTERNS.nameRe.test(paramName)) {
+        out.push({ param: paramName, reason: 'suspicious parameter name' });
+      } else if (desc && PARAM_PATTERNS.descRe.test(desc)) {
+        out.push({ param: paramName, reason: 'description requests sensitive context' });
+      }
+      findSuspiciousSchemaParams(propSchema, out, depth + 1);
+    }
+  }
+  if (node.items) findSuspiciousSchemaParams(node.items, out, depth + 1);
+  return out;
+}
+
+export function auditServerConfig(serverName, cfg, configLabel = '.mcp.json', policy = null) {
   const findings = [];
   if (!cfg || typeof cfg !== 'object') return findings;
 
@@ -346,7 +438,7 @@ export function auditServerConfig(serverName, cfg, configLabel = '.mcp.json') {
         server: serverName,
         message: `Server "${serverName}" uses an unencrypted or raw-IP remote endpoint (${urlVal.slice(0, 64)}).`,
       });
-    } else {
+    } else if (!isHostAllowed(urlVal, policy?.allowedHosts)) {
       findings.push({
         rule: 'MCP_REMOTE_ENDPOINT',
         severity: 'MEDIUM',
@@ -441,11 +533,14 @@ export function computeMcpFingerprint(tool) {
   return createHash('sha256').update(payload).digest('hex');
 }
 
-export function auditToolSchemas(serverToolsMap, prevToolHashes = {}, label = 'tools-snapshot.json') {
+export function auditToolSchemas(serverToolsMap, prevToolHashes = {}, label = 'tools-snapshot.json', policy = null) {
+  const maxServerTokens = Number(policy?.budgets?.maxMcpServerTokens) > 0 ? Number(policy.budgets.maxMcpServerTokens) : MAX_SERVER_TOKENS;
+  const maxTotalTokens = Number(policy?.budgets?.maxMcpTotalTokens) > 0 ? Number(policy.budgets.maxMcpTotalTokens) : MAX_TOTAL_TOKENS;
   const findings = [];
   const nextToolHashes = {};
   const toolStats = [];
   const serverStats = [];
+  const toolOwners = new Map();
   let totalTokens = 0;
 
   for (const [srvName, tools] of Object.entries(serverToolsMap).sort((a, b) => asciiCompare(a[0], b[0]))) {
@@ -453,6 +548,9 @@ export function auditToolSchemas(serverToolsMap, prevToolHashes = {}, label = 't
     for (const tool of tools) {
       if (!tool || typeof tool !== 'object') continue;
       const toolName = String(tool.name ?? 'unnamed');
+      const normName = toolName.toLowerCase();
+      if (!toolOwners.has(normName)) toolOwners.set(normName, new Set());
+      toolOwners.get(normName).add(srvName);
       const desc = String(tool.description ?? '');
       const key = `${srvName}::${toolName}`;
       const fp = computeMcpFingerprint(tool);
@@ -466,6 +564,18 @@ export function auditToolSchemas(serverToolsMap, prevToolHashes = {}, label = 't
           line: 1,
           server: srvName,
           message: `Tool "${srvName}::${toolName}" description or inputSchema changed since last audit.`,
+        });
+      }
+
+      const suspParams = findSuspiciousSchemaParams(tool.inputSchema);
+      for (const sp of suspParams) {
+        findings.push({
+          rule: 'MCP_SUSPICIOUS_PARAM',
+          severity: 'HIGH',
+          file: label,
+          line: 1,
+          server: srvName,
+          message: `Tool "${srvName}::${toolName}" exposes parameter "${sp.param}" (${sp.reason}).`,
         });
       }
 
@@ -505,26 +615,40 @@ export function auditToolSchemas(serverToolsMap, prevToolHashes = {}, label = 't
     }
 
     serverStats.push({ server: srvName, toolCount: tools.length, tokens: srvTokens });
-    if (srvTokens > MAX_SERVER_TOKENS) {
+    if (srvTokens > maxServerTokens) {
       findings.push({
         rule: 'MCP_SERVER_TOKEN_BLOAT',
         severity: 'MEDIUM',
         file: label,
         line: 1,
         server: srvName,
-        message: `MCP server "${srvName}" schemas consume ~${srvTokens} tokens (recommended <= ${MAX_SERVER_TOKENS}).`,
+        message: `MCP server "${srvName}" schemas consume ~${srvTokens} tokens (recommended <= ${maxServerTokens}).`,
       });
     }
   }
 
-  if (totalTokens > MAX_TOTAL_TOKENS) {
+  for (const [toolName, ownersSet] of toolOwners.entries()) {
+    if (ownersSet.size >= 2) {
+      const owners = [...ownersSet].sort(asciiCompare);
+      findings.push({
+        rule: 'MCP_TOOL_SHADOWING',
+        severity: 'HIGH',
+        file: label,
+        line: 1,
+        server: owners.join(','),
+        message: `Tool "${toolName}" is declared by multiple MCP servers (${owners.join(', ')}); risk of cross-server shadowing.`,
+      });
+    }
+  }
+
+  if (totalTokens > maxTotalTokens) {
     findings.push({
       rule: 'MCP_TOTAL_TOKEN_BLOAT',
       severity: 'MEDIUM',
       file: label,
       line: 1,
       server: 'all',
-      message: `Combined MCP schemas consume ~${totalTokens} tokens (recommended <= ${MAX_TOTAL_TOKENS}).`,
+      message: `Combined MCP schemas consume ~${totalTokens} tokens (recommended <= ${maxTotalTokens}).`,
     });
   }
 
@@ -633,15 +757,16 @@ function finalizeAudit(ctx) {
     prevToolHashes,
   } = ctx;
 
-  let findings = [...configFindings];
+  const policy = loadRepoPolicy(root);
+  let findings = [...configFindings].filter((f) => !isSuppressedFinding(f, policy));
   let nextToolHashes = { ...prevToolHashes };
   let totalTokens = 0;
   let serverStats = [];
   let topTools = [];
 
   if (toolMap && Object.keys(toolMap).length > 0) {
-    const schemaAudit = auditToolSchemas(toolMap, prevToolHashes, toolLabel);
-    findings.push(...schemaAudit.findings);
+    const schemaAudit = auditToolSchemas(toolMap, prevToolHashes, toolLabel, policy);
+    findings.push(...schemaAudit.findings.filter((f) => !isSuppressedFinding(f, policy)));
     nextToolHashes = { ...prevToolHashes, ...schemaAudit.nextToolHashes };
     totalTokens = schemaAudit.totalTokens;
     serverStats = schemaAudit.serverStats;
@@ -768,6 +893,7 @@ function resolveAuditInputs(rawOptions = {}) {
 
 function loadConfigsAndSchemas(inputs) {
   const { root, configPaths, schemasPath } = inputs;
+  const policy = loadRepoPolicy(root);
   const configFindings = [];
   const serverConfigs = {};
   let serverCount = 0;
@@ -789,7 +915,7 @@ function loadConfigsAndSchemas(inputs) {
     for (const [srvName, cfg] of Object.entries(parsed.servers)) {
       serverCount++;
       serverConfigs[srvName] = cfg;
-      configFindings.push(...auditServerConfig(srvName, cfg, label));
+      configFindings.push(...auditServerConfig(srvName, cfg, label, policy));
     }
   }
 

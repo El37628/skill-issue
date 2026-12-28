@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CLI_VERSION,
   mergeSarifRuns,
+  renderStepSummary,
   runUnifiedCheck,
 } from '../bin/cli.mjs';
 import { renderHtmlReport } from '../bin/html-report.mjs';
@@ -180,11 +181,39 @@ describe('unified cli, html report, http probe, and action.yml', () => {
     const actionYaml = fs.readFileSync(path.join(REPO_ROOT, 'action.yml'), 'utf8');
     assert.match(actionYaml, /using:\s*'composite'/);
     assert.match(actionYaml, /bin\/cli\.mjs/);
+    assert.match(actionYaml, /GITHUB_STEP_SUMMARY/);
+    const runSection = actionYaml.split(/\n\s+run:\s*\|/)[1] ?? '';
+    assert.ok(!runSection.includes('${{ inputs.'), 'action.yml run block must not interpolate inputs directly');
+
+    const preCommit = fs.readFileSync(path.join(REPO_ROOT, '.pre-commit-hooks.yaml'), 'utf8');
+    for (const id of ['skill-issue', 'skill-issue-trust', 'skill-issue-tokens', 'skill-issue-mcp', 'skill-issue-rules']) {
+      assert.ok(preCommit.includes(`id: ${id}`), `missing pre-commit hook ${id}`);
+    }
 
     const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.type, 'module');
     assert.equal(pkg.dependencies, undefined);
     assert.equal(pkg.devDependencies, undefined);
     assert.equal(pkg.bin['skill-issue'], './bin/cli.mjs');
+  });
+
+  it('renders GitHub Job Summary Markdown and handles zero-config repos without .agents/skills', async () => {
+    const root = makeTempDir();
+    fs.writeFileSync(path.join(root, 'AGENTS.md'), '# Repo Rules\nFollow clean module boundaries.\n', 'utf8');
+    fs.writeFileSync(path.join(root, '.mcp.json'), JSON.stringify({ mcpServers: {} }), 'utf8');
+
+    const summary = await runUnifiedCheck({
+      root,
+      noSkills: true,
+      noTokens: true,
+      noRtfm: true,
+      cachePath: path.join(root, 'cache.json'),
+      force: true,
+    });
+    assert.equal(summary.exitCode, 0);
+    const md = renderStepSummary(summary);
+    assert.match(md, /skill-issue v3\.1\.0 Audit — \*\*PASS\*\*/);
+    assert.match(md, /`rules-diet`/);
+    assert.match(md, /`mcp-diet`/);
   });
 });

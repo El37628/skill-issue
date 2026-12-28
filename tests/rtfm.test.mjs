@@ -18,6 +18,10 @@ import {
   parseRustImports,
   discoverWorkspaces,
   lookupSignature,
+  parsePackageLock,
+  parsePnpmLock,
+  parseYarnLock,
+  parseUvLock,
   suggestExports,
   discoverPythonVenv,
   inspectPythonVenv,
@@ -480,5 +484,65 @@ describe('rtfm', () => {
     const widgetRep = runCheck({ root, files: [widgetConsumer], noGoDoc: true });
     assert.ok(!widgetRep.findings.some((f) => f.message.includes('Symbol "create"')));
     assert.ok(widgetRep.findings.some((f) => f.rule === 'MISSING_EXPORT' && f.message.includes('missingFn')));
+  });
+
+  it('supports lockfile-only mode for package-lock.json, pnpm-lock.yaml, yarn.lock, and uv.lock without node_modules or .venv', () => {
+    const root = makeTempDir();
+    fs.writeFileSync(
+      path.join(root, 'package.json'),
+      JSON.stringify({ name: 'lock-demo', dependencies: { 'acme-sdk': '^1.0.0', '@scope/pkg': '^2.0.0' } }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'package-lock.json'),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/acme-sdk': { version: '2.4.0' },
+        },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'pnpm-lock.yaml'),
+      [
+        "lockfileVersion: '9.0'",
+        'packages:',
+        "  'acme-sdk@2.4.0':",
+        "  '@scope/pkg@2.1.3(peer@1.0.0)':",
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'yarn.lock'),
+      [
+        '"yarn-lib@^1.0.0":',
+        '  version "1.9.2"',
+        '"@berry/lib@npm:^3.0.0":',
+        '  version: 3.2.1',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'pyproject.toml'),
+      '[project]\nname = "py-lock"\ndependencies = ["fastapi==0.100.0"]\n',
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(root, 'uv.lock'),
+      '[[package]]\nname = "fastapi"\nversion = "1.2.0"\n',
+      'utf8'
+    );
+
+    assert.equal(parsePackageLock(path.join(root, 'package-lock.json')).get('acme-sdk'), '2.4.0');
+    assert.equal(parsePnpmLock(path.join(root, 'pnpm-lock.yaml')).get('@scope/pkg'), '2.1.3');
+    assert.equal(parseYarnLock(path.join(root, 'yarn.lock')).get('yarn-lib'), '1.9.2');
+    assert.equal(parseYarnLock(path.join(root, 'yarn.lock')).get('@berry/lib'), '3.2.1');
+    assert.equal(parseUvLock(path.join(root, 'uv.lock')).get('fastapi'), '1.2.0');
+
+    const rep = runCheck({ root, noGoDoc: true, force: true });
+    assert.equal(rep.exitCode, 1, formatReport(rep));
+    assert.ok(rep.findings.some((f) => f.rule === 'VERSION_MISMATCH' && f.message.includes('acme-sdk') && f.message.includes('lockfile')));
+    assert.ok(rep.findings.some((f) => f.rule === 'VERSION_MISMATCH' && f.message.includes('fastapi') && f.message.includes('uv.lock')));
   });
 });

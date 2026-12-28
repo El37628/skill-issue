@@ -17,7 +17,7 @@ export {
   scanRuleSecurity,
 };
 
-export const RULES_VERSION = '1.1.0';
+export const RULES_VERSION = '1.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const DEFAULT_MAX_FILE_TOKENS = 2000;
@@ -331,6 +331,163 @@ export function suggestClosestPaths(missingRef, workspaceFiles = [], limit = 2) 
   return scored.slice(0, limit).map((s) => s.cand);
 }
 
+function loadRepoPolicy(root) {
+  const empty = { ignoreRules: new Set(), suppress: [], budgets: {} };
+  if (!root) return empty;
+  const cfgPath = path.join(root, '.agents', 'skill-issue.config.json');
+  if (!fs.existsSync(cfgPath)) return empty;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      ignoreRules: new Set(Array.isArray(parsed.ignoreRules) ? parsed.ignoreRules.map((r) => String(r).trim()) : []),
+      suppress: Array.isArray(parsed.suppress) ? parsed.suppress.filter((s) => s && typeof s === 'object') : [],
+      budgets: parsed.budgets && typeof parsed.budgets === 'object' ? parsed.budgets : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+function isSuppressedFinding(f, policy) {
+  if (!policy) return false;
+  if (policy.ignoreRules?.has(f.rule)) return true;
+  for (const s of policy.suppress ?? []) {
+    if (s.rule && s.rule !== f.rule) continue;
+    if (s.path && !String(f.file ?? '').replaceAll('\\', '/').includes(String(s.path).replaceAll('\\', '/'))) continue;
+    if (s.rule || s.path) return true;
+  }
+  return false;
+}
+
+function loadMakefileTargets(root) {
+  const mkPath = path.join(root, 'Makefile');
+  if (!fs.existsSync(mkPath)) return { exists: false, targets: new Set() };
+  try {
+    const targets = new Set();
+    const lines = fs.readFileSync(mkPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const m = line.match(/^([A-Za-z0-9_.-]+)\s*:(?!=)/);
+      if (m && !m[1].startsWith('.')) targets.add(m[1]);
+    }
+    return { exists: true, targets };
+  } catch {
+    return { exists: false, targets: new Set() };
+  }
+}
+
+export function parseRuleFrontmatter(content) {
+  const match = String(content ?? '').match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  if (!match) return { hasFrontmatter: false, data: {} };
+  const data = {};
+  const lines = match[1].split(/\r?\n/);
+  const parseList = (raw) => {
+    const inner = raw.trim().replace(/^\[|\]$/g, '').trim();
+    if (!inner) return [];
+    return inner.split(',').map((item) => item.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const kv = lines[i].match(/^([A-Za-z_][\w-]*)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    const val = kv[2].trim();
+    if (key === 'alwaysApply') {
+      data.alwaysApply = /^true$/i.test(val);
+    } else if (key === 'globs' || key === 'applyTo') {
+      if (!val) {
+        const items = [];
+        while (i + 1 < lines.length && /^\s*-\s+/.test(lines[i + 1])) {
+          i++;
+          items.push(lines[i].replace(/^\s*-\s+/, '').trim().replace(/^['"]|['"]$/g, ''));
+        }
+        data[key] = items;
+      } else if (val.startsWith('[') && val.endsWith(']')) {
+        data[key] = parseList(val);
+      } else {
+        const unq = val.replace(/^['"]|['"]$/g, '');
+        data[key] = unq.includes(',') ? unq.split(',').map((x) => x.trim()).filter(Boolean) : [unq];
+      }
+    } else {
+      data[key] = val.replace(/^['"]|['"]$/g, '');
+    }
+  }
+  return { hasFrontmatter: true, data };
+}
+
+export function globToRegExp(globPattern) {
+  const norm = toPosix(String(globPattern ?? '').trim().replace(/^[./]+/, ''));
+  let re = '^';
+  for (let i = 0; i < norm.length; i++) {
+    const ch = norm[i];
+    if (ch === '*') {
+      if (norm[i + 1] === '*') {
+        if (norm[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 2;
+        } else {
+          re += '.*';
+          i += 1;
+        }
+      } else {
+        re += '[^/]*';
+      }
+    } else if (ch === '?') {
+      re += '[^/]';
+    } else if (ch === '{') {
+      const close = norm.indexOf('}', i + 1);
+      if (close !== -1) {
+        const opts = norm.slice(i + 1, close).split(',').map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        re += `(?:${opts.join('|')})`;
+        i = close;
+      } else {
+        re += '\\{';
+      }
+    } else {
+      re += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+  }
+  re += '$';
+  return new RegExp(re, 'i');
+}
+
+export function checkRuleFrontmatter(content, relPath, tokens, linesCount, workspaceFiles = []) {
+  const findings = [];
+  const lower = String(relPath ?? '').toLowerCase();
+  if (!lower.endsWith('.mdc') && !lower.endsWith('.instructions.md')) return findings;
+  const parsed = parseRuleFrontmatter(content);
+  if (!parsed.hasFrontmatter) return findings;
+
+  const patterns = [
+    ...(Array.isArray(parsed.data.globs) ? parsed.data.globs : []),
+    ...(Array.isArray(parsed.data.applyTo) ? parsed.data.applyTo : []),
+  ];
+  for (const pat of patterns) {
+    if (!pat || pat === '*' || pat === '**' || pat === '**/*') continue;
+    const re = globToRegExp(pat);
+    if (!workspaceFiles.some((f) => re.test(f))) {
+      findings.push({
+        rule: 'DEAD_RULE_GLOB',
+        severity: 'MEDIUM',
+        file: relPath,
+        line: 1,
+        message: `Rule glob pattern "${pat}" matches 0 files in workspace.`,
+      });
+    }
+  }
+
+  if (parsed.data.alwaysApply === true && (tokens > 800 || linesCount > 120)) {
+    findings.push({
+      rule: 'ALWAYS_APPLY_BLOAT',
+      severity: 'MEDIUM',
+      file: relPath,
+      line: 1,
+      message: `Rule file "${relPath}" sets alwaysApply: true with ~${tokens} tokens (${linesCount} lines); scope with globs or trim.`,
+    });
+  }
+
+  return findings;
+}
+
 export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exists: false, scripts: new Set() }, options = {}) {
   const findings = [];
   const seen = new Set();
@@ -338,6 +495,7 @@ export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exis
   const lines = String(content ?? '').split(/\r?\n/);
   let inFence = false;
   let cachedWorkspaceFiles = options.workspaceFiles ?? null;
+  const makefileInfo = options.makefileInfo ?? loadMakefileTargets(root);
 
   const getHint = (missingTarget) => {
     if (cachedWorkspaceFiles === null) {
@@ -365,13 +523,20 @@ export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exis
     const isNegated = NEGATION_EXAMPLE_RE.test(line);
 
     if (inFence) {
-      // Concrete `node <script.(mjs|js|cjs|ts)>` inside code blocks
+      // Concrete `node <script.(mjs|js|cjs|ts)>` or `python[3] <script.py>` inside code blocks
       if (!isNegated) {
         for (const m of line.matchAll(/\bnode\s+([^\s'"`|;&><]+\.(?:mjs|js|cjs|mts|ts))\b/g)) {
           const target = m[1];
           if (target.startsWith('-') || /[<>*{}$[\]]/.test(target) || target.includes('..')) continue;
           if (!refExists(root, baseDir, target)) {
             pushUnique('DEAD_FILE_REF', lineNo, `Referenced script "${target}" does not exist in workspace${getHint(target)}`, target);
+          }
+        }
+        for (const m of line.matchAll(/\bpython3?\s+([^\s'"`|;&><]+\.py)\b/g)) {
+          const target = m[1];
+          if (target.startsWith('-') || /[<>*{}$[\]]/.test(target) || target.includes('..')) continue;
+          if (!refExists(root, baseDir, target)) {
+            pushUnique('DEAD_FILE_REF', lineNo, `Referenced Python script "${target}" does not exist in workspace${getHint(target)}`, target);
           }
         }
       }
@@ -412,6 +577,14 @@ export function checkDeadReferences(content, relPath, root, pkgJsonInfo = { exis
       }
       if (/\b(?:npm|pnpm)\s+test\b/.test(line) && !pkgJsonInfo.scripts.has('test')) {
         pushUnique('DEAD_SCRIPT_REF', lineNo, 'Referenced package.json "test" script is not defined.', 'test');
+      }
+    }
+    if (makefileInfo.exists && !isNegated) {
+      for (const m of line.matchAll(/\bmake\s+(?:-[A-Za-z]+\s+|[A-Za-z_][\w]*=[^\s]+\s+)*([A-Za-z0-9_.-]+)\b/g)) {
+        const tgt = m[1];
+        if (!makefileInfo.targets.has(tgt)) {
+          pushUnique('DEAD_SCRIPT_REF', lineNo, `Referenced Makefile target "${tgt}" is not defined.`, `make:${tgt}`);
+        }
       }
     }
   }
@@ -460,8 +633,13 @@ export function runRulesAudit(rawOptions = {}) {
     : path.join(root, '.agents', '.skill-issue-cache.json');
   const force = Boolean(rawOptions.force);
   const strict = Boolean(rawOptions.strict);
-  const maxFileTokens = strict ? STRICT_MAX_FILE_TOKENS : DEFAULT_MAX_FILE_TOKENS;
-  const maxTotalTokens = strict ? STRICT_MAX_TOTAL_TOKENS : DEFAULT_MAX_TOTAL_TOKENS;
+  const policy = loadRepoPolicy(root);
+  const maxFileTokens = Number(policy.budgets?.maxRuleFileTokens) > 0
+    ? Number(policy.budgets.maxRuleFileTokens)
+    : (strict ? STRICT_MAX_FILE_TOKENS : DEFAULT_MAX_FILE_TOKENS);
+  const maxTotalTokens = Number(policy.budgets?.maxRuleTotalTokens) > 0
+    ? Number(policy.budgets.maxRuleTotalTokens)
+    : (strict ? STRICT_MAX_TOTAL_TOKENS : DEFAULT_MAX_TOTAL_TOKENS);
   const maxFileLines = strict ? STRICT_MAX_FILE_LINES : DEFAULT_MAX_FILE_LINES;
   const explicitFiles = Array.isArray(rawOptions.files) && rawOptions.files.length > 0;
   const targetFiles = explicitFiles
@@ -516,7 +694,13 @@ export function runRulesAudit(rawOptions = {}) {
   }
 
   const pkgJsonInfo = loadPackageJsonInfo(root);
-  const findings = [];
+  const makefileInfo = loadMakefileTargets(root);
+  let workspaceFiles = null;
+  const getWsFiles = () => {
+    if (workspaceFiles === null) workspaceFiles = collectWorkspaceFiles(root);
+    return workspaceFiles;
+  };
+  let findings = [];
   const ruleDocs = [];
   let totalTokens = 0;
 
@@ -565,7 +749,11 @@ export function runRulesAudit(rawOptions = {}) {
     }
 
     findings.push(...scanRuleSecurity(content, relPath));
-    findings.push(...checkDeadReferences(content, relPath, root, pkgJsonInfo));
+    findings.push(...checkDeadReferences(content, relPath, root, pkgJsonInfo, { makefileInfo }));
+    const lowerRel = relPath.toLowerCase();
+    if (lowerRel.endsWith('.mdc') || lowerRel.endsWith('.instructions.md')) {
+      findings.push(...checkRuleFrontmatter(content, relPath, tokens, linesCount, getWsFiles()));
+    }
   }
 
   findings.push(...detectDirectiveContradictions(ruleDocs));
@@ -580,6 +768,8 @@ export function runRulesAudit(rawOptions = {}) {
       message: `Combined always-loaded rule files consume ~${totalTokens} tokens (recommended <= ${maxTotalTokens}).`,
     });
   }
+
+  findings = findings.filter((f) => !isSuppressedFinding(f, policy));
 
   const topFiles = [...ruleDocs]
     .sort((a, b) => b.tokens - a.tokens || asciiCompare(a.relPath, b.relPath))

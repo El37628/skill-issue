@@ -2,6 +2,18 @@
 
 All notable changes to `skill-issue` are documented in this file.
 
+## [3.1.0] — 2026-12-28
+
+### Added
+- **Marketplace Action Hardening (`action.yml` + `$GITHUB_STEP_SUMMARY`)** — Zero-config handling for repos without `.agents/skills/`, full `env:` input indirection (eliminating script-injection warnings), `author: 'El37628'`, native Markdown Job Summary (`--summary-file` / `write-summary`), and live `uses: ./` dogfooding in CI.
+- **`.pre-commit-hooks.yaml`** — Ready-to-use `pre-commit` hooks (`skill-issue`, `skill-issue-trust`, `skill-issue-tokens`, `skill-issue-mcp`, `skill-issue-rules`).
+- **Shared Repo Policy (`.agents/skill-issue.config.json`)** — Optional workspace policy supporting `allowedHosts`, `ignoreRules`, `suppress`, and token-budget overrides across skills.
+- **`mcp-diet` v1.3.0** — Cross-server tool-name shadowing (`MCP_TOOL_SHADOWING`) and side-channel exfiltration `inputSchema` parameter detection (`MCP_SUSPICIOUS_PARAM`).
+- **`rules-diet` v1.2.0** — `.cursor/rules/*.mdc` & `.github/instructions/*.instructions.md` frontmatter validation (`DEAD_RULE_GLOB`, `ALWAYS_APPLY_BLOAT`), `Makefile` target checks, and fenced `python` script checks.
+- **`token-diet` v2.2.0** — Routing runner-up margin warnings (`fragileCount`, `--min-margin`) in `--eval-suite` and cleanup of duplicate `formatReport` branches.
+- **`trust-issues` v2.3.0** — Added `--changed-only` / `--base-ref` git PR diff mode and cross-file relative import taint analysis (`CROSS_FILE_TAINT`) in `policy-and-taint.mjs`.
+- **`rtfm` v2.2.0** — Added lockfile-only inspection (`lockfile-inspector.mjs`) for `package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, and `uv.lock` when `node_modules/` or `.venv/` is absent.
+
 ## [3.0.0] — 2026-12-27
 
 ### Added

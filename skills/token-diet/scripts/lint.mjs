@@ -13,7 +13,7 @@ import {
 
 export { CLIENT_PROFILES, planSkillDiet, runEvalSuite };
 
-export const RULES_VERSION = '2.1.0';
+export const RULES_VERSION = '2.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const NAME_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
@@ -58,6 +58,7 @@ const HELP_TEXT = [
   '  --path <file-or-dir>     Lint a single SKILL.md file or skill directory',
   '  --test-prompt <prompt>   Dry-run trigger scoring against installed skills',
   '  --eval-suite <path>      Run prompt regression JSON suite against installed skills',
+  '  --min-margin <num>       Minimum top-1 vs runner-up score margin before flagging fragile (default: 0.15)',
   '  --plan-diet              Generate section-by-section references/ split plans for bloated skills',
   '  --client <name>          Client ceiling profile: claude | codex | antigravity | cursor',
   '  --cache <path>           Cache JSON file path (default: <root>/.agents/.skill-issue-cache.json)',
@@ -89,7 +90,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
     verbose: false,
     planDiet: false,
     evalSuite: undefined,
-    client: 'claude',
+    minMargin: 0.15,
+    client: undefined,
     targetPath: undefined,
     testPrompt: undefined,
     cache: undefined,
@@ -119,6 +121,11 @@ export function parseArgs(argv = process.argv.slice(2)) {
       i++;
     } else if (arg.startsWith('--eval-suite=')) {
       opts.evalSuite = path.resolve(arg.slice('--eval-suite='.length));
+    } else if (arg === '--min-margin') {
+      opts.minMargin = Number(readValueArg(argv, i, '--min-margin'));
+      i++;
+    } else if (arg.startsWith('--min-margin=')) {
+      opts.minMargin = Number(arg.slice('--min-margin='.length));
     } else if (arg === '--client') {
       opts.client = readValueArg(argv, i, '--client').toLowerCase();
       i++;
@@ -169,6 +176,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
     verbose: opts.verbose,
     planDiet: opts.planDiet,
     evalSuite: opts.evalSuite,
+    minMargin: opts.minMargin,
     client: opts.client,
     targetPath: opts.targetPath,
     testPrompt: opts.testPrompt,
@@ -994,8 +1002,26 @@ function writeCache(cachePath, cacheObj) {
   }
 }
 
+function loadRepoPolicy(root) {
+  const empty = { ignoreRules: new Set(), budgets: {} };
+  if (!root) return empty;
+  const cfgPath = path.join(root, '.agents', 'skill-issue.config.json');
+  if (!fs.existsSync(cfgPath)) return empty;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object') return empty;
+    return {
+      ignoreRules: new Set(Array.isArray(parsed.ignoreRules) ? parsed.ignoreRules.map((r) => String(r).trim()) : []),
+      budgets: parsed.budgets && typeof parsed.budgets === 'object' ? parsed.budgets : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
 export function runLint(rawOptions = {}) {
   const root = rawOptions.root ? path.resolve(rawOptions.root) : (rawOptions.global ? path.join(os.homedir(), '.agents') : process.cwd());
+  const policy = loadRepoPolicy(root);
   const skillsDir = rawOptions.skillsDir
     ? path.resolve(rawOptions.skillsDir)
     : (rawOptions.global ? path.join(os.homedir(), '.agents', 'skills') : path.join(root, '.agents', 'skills'));
@@ -1009,7 +1035,9 @@ export function runLint(rawOptions = {}) {
   const verbose = Boolean(rawOptions.verbose);
   const planDiet = Boolean(rawOptions.planDiet);
   const evalSuitePath = rawOptions.evalSuite ? path.resolve(rawOptions.evalSuite) : undefined;
-  const profile = CLIENT_PROFILES[rawOptions.client] ?? CLIENT_PROFILES.claude;
+  const clientName = rawOptions.client ?? policy.budgets?.client ?? 'claude';
+  const profile = CLIENT_PROFILES[clientName] ?? CLIENT_PROFILES.claude;
+  const minMargin = Number.isFinite(Number(rawOptions.minMargin)) ? Number(rawOptions.minMargin) : 0.15;
   const warnChars = profile.warnChars;
   const ceilingChars = profile.ceilingChars;
   const warnTokens = profile.warnTokens;
@@ -1238,7 +1266,7 @@ export function runLint(rawOptions = {}) {
     try {
       const rawSuite = JSON.parse(fs.readFileSync(evalSuitePath, 'utf8'));
       const cases = Array.isArray(rawSuite) ? rawSuite : (rawSuite && Array.isArray(rawSuite.cases) ? rawSuite.cases : []);
-      evalResults = runEvalSuite(cases, validated, scorePromptAgainstSkills);
+      evalResults = runEvalSuite(cases, validated, scorePromptAgainstSkills, { minMargin });
     } catch (err) {
       errors.push({
         level: 'ERROR',
@@ -1252,12 +1280,15 @@ export function runLint(rawOptions = {}) {
 
   const promptResults = testPrompt ? scorePromptAgainstSkills(testPrompt, validated) : null;
 
+  const filteredErrors = errors.filter((e) => !policy.ignoreRules.has(e.rule));
+  const filteredWarnings = warnings.filter((w) => !policy.ignoreRules.has(w.rule));
+
   let status = 'clean';
   let exitCode = 0;
-  if (errors.length > 0 || (evalResults && evalResults.failed > 0)) {
+  if (filteredErrors.length > 0 || (evalResults && evalResults.failed > 0)) {
     status = 'error';
     exitCode = 2;
-  } else if (warnings.length > 0) {
+  } else if (filteredWarnings.length > 0) {
     status = 'warn';
     exitCode = 1;
   }
@@ -1282,8 +1313,8 @@ export function runLint(rawOptions = {}) {
     skipped: false,
     verbose,
     missingNegativeBoundaryCount,
-    errors,
-    warnings,
+    errors: filteredErrors,
+    warnings: filteredWarnings,
     collisions,
     tokenTax: {
       client: profile.name,
@@ -1321,37 +1352,17 @@ export function formatReport(report, options = {}) {
       if (r.negativeMatches.length > 0) details.push(`neg: ${r.negativeMatches.join(', ')}`);
       lines.push(`- ${r.verdict} \`${r.name}\` (score ${r.score})${details.length ? ` — ${details.join(' | ')}` : ''}`);
     }
-    if (report.evalResults) {
-    lines.push(`EVAL SUITE: ${report.evalResults.passed}/${report.evalResults.total} passed (${report.evalResults.failed} failed)`);
-    for (const res of report.evalResults.results) {
-      const icon = res.passed ? 'PASS' : 'FAIL';
-      const detail = res.passed ? `-> \`${res.actual}\` (${res.verdict})` : res.reasons.join('; ');
-      lines.push(`- ${icon}: "${res.prompt}" ${detail}`);
-    }
-    return lines.join('\n');
-  }
-
-  if (report.dietPlans && report.dietPlans.length > 0) {
-    lines.push('DIET BLUEPRINT:');
-    for (const plan of report.dietPlans) {
-      lines.push(`- \`${plan.relPath}\`: ${plan.beforeLines} lines (~${plan.beforeTokens} tok) -> ${plan.afterLines} lines (~${plan.afterTokens} tok, -${plan.percentSaved}%)`);
-      for (const mv of plan.moves) {
-        lines.push(`  - Move \`## ${mv.heading}\` (line ${mv.startLine}, ${mv.lineCount} lines, ~${mv.tokens} tok) -> \`${mv.suggestedRef}\``);
-      }
-    }
-    lines.push('');
-  }
-
-  if (report.errors.length === 0 && report.warnings.length === 0) {
+    if (report.errors.length === 0 && report.warnings.length === 0 && !report.evalResults && (!report.dietPlans || report.dietPlans.length === 0)) {
       return lines.join('\n');
     }
     lines.push('');
   }
 
   if (report.evalResults) {
-    lines.push(`EVAL SUITE: ${report.evalResults.passed}/${report.evalResults.total} passed (${report.evalResults.failed} failed)`);
+    const fragNote = report.evalResults.fragileCount > 0 ? `, ${report.evalResults.fragileCount} fragile` : '';
+    lines.push(`EVAL SUITE: ${report.evalResults.passed}/${report.evalResults.total} passed (${report.evalResults.failed} failed${fragNote})`);
     for (const res of report.evalResults.results) {
-      const icon = res.passed ? 'PASS' : 'FAIL';
+      const icon = !res.passed ? 'FAIL' : (res.fragile ? `PASS [FRAGILE margin=${res.margin} vs \`${res.runnerUp}\`]` : 'PASS');
       const detail = res.passed ? `-> \`${res.actual}\` (${res.verdict})` : res.reasons.join('; ');
       lines.push(`- ${icon}: "${res.prompt}" ${detail}`);
     }

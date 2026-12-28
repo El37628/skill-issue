@@ -41,6 +41,12 @@ import {
   parseRustImports,
 } from './rust-inspector.mjs';
 import { discoverWorkspaces, lookupSignature } from './signature-lookup.mjs';
+import {
+  parsePackageLock,
+  parsePnpmLock,
+  parseUvLock,
+  parseYarnLock,
+} from './lockfile-inspector.mjs';
 
 export {
   parsePackageJson,
@@ -62,14 +68,18 @@ export {
   parseRustImports,
   discoverWorkspaces,
   lookupSignature,
+  parsePackageLock,
+  parsePnpmLock,
+  parseYarnLock,
+  parseUvLock,
 };
 
-export const RULES_VERSION = '2.1.0';
+export const RULES_VERSION = '2.2.0';
 
 const CACHE_SCHEMA_VERSION = 1;
 const MANIFEST_NAMES = [
-  'package.json', 'package-lock.json', 'go.mod',
-  'requirements.txt', 'pyproject.toml', 'Cargo.toml', 'Cargo.lock',
+  'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock',
+  'go.mod', 'requirements.txt', 'pyproject.toml', 'uv.lock', 'Cargo.toml', 'Cargo.lock',
 ];
 
 const DEPRECATED_PATTERNS = [
@@ -777,6 +787,21 @@ export function runCheck(rawOptions = {}) {
 
   const aliases = loadPathAliases(root);
   const hasNodeModules = Boolean(findNodeModulesRoot(root));
+  const nodeLockVersions = new Map();
+  if (manifestEntries['package-lock.json']) {
+    for (const [k, v] of parsePackageLock(manifestEntries['package-lock.json'].path)) nodeLockVersions.set(k, v);
+  }
+  if (manifestEntries['pnpm-lock.yaml']) {
+    for (const [k, v] of parsePnpmLock(manifestEntries['pnpm-lock.yaml'].path)) {
+      if (!nodeLockVersions.has(k)) nodeLockVersions.set(k, v);
+    }
+  }
+  if (manifestEntries['yarn.lock']) {
+    for (const [k, v] of parseYarnLock(manifestEntries['yarn.lock'].path)) {
+      if (!nodeLockVersions.has(k)) nodeLockVersions.set(k, v);
+    }
+  }
+  const hasNodeLock = nodeLockVersions.size > 0;
   const nodePackages = new Map();
   const nodeSummary = [];
   if (manifestEntries['package.json']) {
@@ -793,16 +818,22 @@ export function runCheck(rawOptions = {}) {
       const declared = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies };
       for (const name of Object.keys(declared).sort(asciiCompare)) {
         const info = inspectNodePackage(root, name);
+        const lockedVer = !info.installed && hasNodeLock ? (nodeLockVersions.get(name) ?? null) : null;
+        if (lockedVer) {
+          info.version = lockedVer;
+          info.lockedOnly = true;
+          info.installed = true;
+        }
         nodePackages.set(name, info);
         nodeSummary.push({
           name,
           declared: declared[name],
-          installed: info.installed ? info.version : null,
+          installed: info.installed ? (lockedVer ? `${lockedVer} (lockfile)` : info.version) : null,
           exports: info.exportsList,
           symbols: [...info.symbols].sort(asciiCompare).slice(0, 12),
         });
-        if (hasNodeModules && Object.prototype.hasOwnProperty.call(pkg.dependencies, name)) {
-          if (!info.installed) {
+        if (Object.prototype.hasOwnProperty.call(pkg.dependencies, name)) {
+          if (hasNodeModules && !info.installed) {
             findings.push({
               rule: 'UNINSTALLED_DEPENDENCY',
               severity: 'MEDIUM',
@@ -810,7 +841,7 @@ export function runCheck(rawOptions = {}) {
               line: 1,
               message: `Declared dependency "${name}" (${declared[name]}) is not installed in node_modules.`,
             });
-          } else if (info.version) {
+          } else if (info.installed && info.version) {
             const declaredMajor = extractDeclaredMajor(declared[name]);
             const installedMajor = parseMajorVersion(info.version);
             if (declaredMajor !== null && installedMajor !== null && declaredMajor !== installedMajor) {
@@ -819,7 +850,7 @@ export function runCheck(rawOptions = {}) {
                 severity: 'MEDIUM',
                 file: 'package.json',
                 line: 1,
-                message: `Declared "${name}": "${declared[name]}" (major ${declaredMajor}), but installed version is ${info.version} (major ${installedMajor}).`,
+                message: `Declared "${name}": "${declared[name]}" (major ${declaredMajor}), but ${lockedVer ? 'lockfile' : 'installed'} version is ${info.version} (major ${installedMajor}).`,
               });
             }
           }
@@ -843,15 +874,40 @@ export function runCheck(rawOptions = {}) {
   }
   const venv = discoverPythonVenv(root);
   const pythonPackages = venv ? inspectPythonVenv(venv.sitePackages) : new Map();
+  const uvLocked = manifestEntries['uv.lock'] ? parseUvLock(manifestEntries['uv.lock'].path) : new Map();
+  if (!venv && uvLocked.size > 0) {
+    for (const [norm, ver] of uvLocked.entries()) {
+      pythonPackages.set(norm, { name: norm, version: ver, exports: [], lockedOnly: true });
+    }
+  }
   const pythonSummary = [];
   for (const [norm, req] of [...pyDeclared.entries()].sort((a, b) => asciiCompare(a[0], b[0]))) {
     const inst = pythonPackages.get(norm);
+    if (!inst && uvLocked.has(norm)) {
+      const lv = uvLocked.get(norm);
+      pythonPackages.set(norm, { name: req.name, version: lv, exports: [], lockedOnly: true });
+    }
+    const finalInst = pythonPackages.get(norm);
     pythonSummary.push({
       name: req.name,
       declared: req.constraint,
-      installed: inst ? inst.version : null,
-      exports: inst ? inst.exports.slice(0, 10) : [],
+      installed: finalInst ? (finalInst.lockedOnly ? `${finalInst.version} (lockfile)` : finalInst.version) : null,
+      exports: finalInst ? finalInst.exports.slice(0, 10) : [],
     });
+    if (finalInst && finalInst.lockedOnly && req.constraint) {
+      const cm = String(req.constraint).match(/^(?:==|~=)(\d+)/);
+      const dm = cm ? Number(cm[1]) : null;
+      const lm = parseMajorVersion(finalInst.version);
+      if (dm !== null && lm !== null && dm !== lm) {
+        findings.push({
+          rule: 'VERSION_MISMATCH',
+          severity: 'MEDIUM',
+          file: manifestEntries['pyproject.toml'] ? 'pyproject.toml' : 'requirements.txt',
+          line: 1,
+          message: `Declared "${req.name}" (${req.constraint}, major ${dm}), but uv.lock has ${finalInst.version} (major ${lm}).`,
+        });
+      }
+    }
   }
 
   const rustInfo = manifestEntries['Cargo.toml'] ? inspectRustWorkspace(root) : null;

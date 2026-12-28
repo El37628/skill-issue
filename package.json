@@ -1,6 +1,6 @@
 {
   "name": "skill-issue",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "description": "Zero-dependency Agent Skills security, token-budget, MCP, rules, and dependency-drift toolkit",
   "license": "MIT",
   "type": "module",

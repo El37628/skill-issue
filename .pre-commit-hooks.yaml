@@ -1,0 +1,34 @@
+- id: skill-issue
+  name: skill-issue unified audit
+  description: Audit agent skills, token budgets, MCP configs, and repo rules with zero dependencies.
+  entry: node bin/cli.mjs check --force --no-rtfm
+  language: system
+  pass_filenames: false
+
+- id: skill-issue-trust
+  name: trust-issues skill security audit
+  description: Audit installed agent skills offline for tampering, obfuscated payloads, and prompt injection.
+  entry: node skills/trust-issues/scripts/scan.mjs --force
+  language: system
+  pass_filenames: false
+
+- id: skill-issue-tokens
+  name: token-diet SKILL.md linter
+  description: Validate SKILL.md YAML frontmatter, startup token budgets, and trigger collisions.
+  entry: node skills/token-diet/scripts/lint.mjs --strict --force
+  language: system
+  pass_filenames: false
+
+- id: skill-issue-mcp
+  name: mcp-diet MCP config auditor
+  description: Audit MCP server configs for inline shell wrappers, unpinned specs, secrets, and endpoint risks.
+  entry: node skills/mcp-diet/scripts/audit.mjs --force
+  language: system
+  pass_filenames: false
+
+- id: skill-issue-rules
+  name: rules-diet repo instruction auditor
+  description: Audit AGENTS.md, CLAUDE.md, GEMINI.md, .cursor/rules, and copilot-instructions.md.
+  entry: node skills/rules-diet/scripts/lint-rules.mjs --force
+  language: system
+  pass_filenames: false

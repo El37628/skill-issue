@@ -151,7 +151,7 @@ node skills/rules-diet/scripts/lint-rules.mjs --recursive --strict --sarif > rul
 
 ## Reusable GitHub Action
 
-Drop this into `.github/workflows/skill-issue.yml` to run all checks on every PR (with optional SARIF Code Scanning and single-file HTML dashboard output):
+Published on the **GitHub Marketplace**. Drop this into `.github/workflows/skill-issue.yml` to run all checks on every PR with a native `$GITHUB_STEP_SUMMARY` scorecard (repos without `.agents/skills/` are handled cleanly), optional merged SARIF Code Scanning, and a single-file HTML dashboard:
 
 ```yaml
 - uses: El37628/skill-issue@v3
@@ -160,6 +160,29 @@ Drop this into `.github/workflows/skill-issue.yml` to run all checks on every PR
     strict: 'true'
     sarif-file: skill-issue.sarif
     html-file: skill-issue-report.html
+```
+
+## Pre-Commit & Policy Config
+
+Use `.pre-commit-hooks.yaml` with the `pre-commit` framework:
+
+```yaml
+repos:
+  - repo: https://github.com/El37628/skill-issue
+    rev: v3.1.0
+    hooks:
+      - id: skill-issue
+```
+
+Customize allowed internal hosts, rule suppressions, and token budgets in optional `.agents/skill-issue.config.json`:
+
+```json
+{
+  "allowedHosts": ["docs.company.internal", "*.corp.internal"],
+  "ignoreRules": [],
+  "suppress": [],
+  "budgets": { "client": "claude", "maxMcpServerTokens": 4000, "maxRuleTotalTokens": 6000 }
+}
 ```
 
 ## Unified CLI & HTML Dashboard
